@@ -17,14 +17,20 @@ Beschreibung: Findet neue Tickets mit Sprachaufnahmen durch minütliches
               Firmenzuweisungen aus dem Änderungsprotokoll
               (entity_changes) - hier setzt der erste Lauf nur die Cursor,
               damit ein Deployment keine Alttickets markiert.
-Letzte Änderung: 2026-11-16
+              Die Mail-Aufbereitung (Betreff/Beschreibung, Bündelung von
+              Systemmails) hängt an einer fünften Quelle: eingehende Mails,
+              die ein Ticket erzeugt haben (mails/bug_mails) - auch hier
+              setzt der erste Lauf nur den Cursor.
+Letzte Änderung: 2026-11-30
 """
 
 import logging
 
 from . import db
 from .duplicates import KEY_PREFIX as DUPLICATE_KEY_PREFIX
-from .processor import is_audio_file
+from .mail_triage import KEY_PREFIX as MAIL_TRIAGE_KEY_PREFIX
+from .system_mails import KEY_PREFIX as SYSTEM_MAIL_KEY_PREFIX
+from .processor import CLOSE_KEY_PREFIX, is_audio_file
 
 LOG = logging.getLogger("tanss_triage.poller")
 
@@ -32,6 +38,7 @@ CURSOR_MAILS = "mail_attachments_max_id"
 CURSOR_FILES = "bug_files_max_id"
 CURSOR_TICKETS = "bug_max_id"
 CURSOR_CHANGES = "entity_changes_max_id"
+CURSOR_MAIL_TICKETS = "mail_ticket_max_mail_id"
 
 # Wartezeit, bevor eine fehlgeschlagene Duplikatprüfung erneut eingereiht
 # wird - ein LLM-Ausfall dauert selten nur eine Minute.
@@ -39,14 +46,17 @@ DUPLICATE_RETRY_SECONDS = 600
 
 
 class Poller:
-    def __init__(self, cfg, state, enqueue, enqueue_duplicate=None):
+    def __init__(self, cfg, state, enqueue, enqueue_duplicate=None,
+                 enqueue_mail=None):
         """enqueue reiht ein Ticket zur Audio-Verarbeitung ein,
-        enqueue_duplicate zur Duplikatprüfung (None = Erkennung ruht);
-        beide nehmen Ticket-IDs."""
+        enqueue_duplicate zur Duplikatprüfung, enqueue_mail zur
+        Mail-Aufbereitung (None = die jeweilige Funktion ruht); alle
+        nehmen Ticket-IDs."""
         self.cfg = cfg
         self.state = state
         self.enqueue = enqueue
         self.enqueue_duplicate = enqueue_duplicate
+        self.enqueue_mail = enqueue_mail
         self._db_was_down = False
 
     @property
@@ -58,8 +68,18 @@ class Poller:
         """Ein Poll-Zyklus; Fehler beenden nie den Betrieb."""
         tickets = set()
         duplicate_tickets = set()
+        mail_tickets = set()
         ok = self._poll_mail_attachments(tickets)
         ok = self._poll_bug_files(tickets) and ok
+        # Leere Sprachnachrichten, deren Schließen scheiterte: erneut
+        # durch die Audio-Verarbeitung, die holt es nach.
+        tickets.update(self.state.failed_tickets(CLOSE_KEY_PREFIX,
+                                                 DUPLICATE_RETRY_SECONDS))
+        if self.enqueue_mail is not None:
+            ok = self._poll_mail_tickets(mail_tickets) and ok
+            for prefix in (MAIL_TRIAGE_KEY_PREFIX, SYSTEM_MAIL_KEY_PREFIX):
+                mail_tickets.update(self.state.failed_tickets(
+                    prefix, DUPLICATE_RETRY_SECONDS))
         if self._duplicates_active:
             ok = self._poll_new_tickets(duplicate_tickets) and ok
             ok = self._poll_company_changes(duplicate_tickets) and ok
@@ -82,6 +102,11 @@ class Poller:
         for ticket_id in sorted(tickets):
             LOG.info("Polling: neues Audio in Ticket %d.", ticket_id)
             self.enqueue(ticket_id)
+        # Dann die Mail-Tickets: Betreff/Beschreibung setzen bzw.
+        # Systemmails bündeln, bevor die Duplikatprüfung hinsieht.
+        for ticket_id in sorted(mail_tickets):
+            LOG.debug("Polling: Mail-Ticket %d.", ticket_id)
+            self.enqueue_mail(ticket_id)
         # Audio zuerst: die Duplikatprüfung soll den fertigen Betreff sehen.
         for ticket_id in sorted(duplicate_tickets):
             LOG.debug("Polling: Duplikatprüfung für Ticket %d.", ticket_id)
@@ -160,4 +185,18 @@ class Poller:
                 return False
             tickets.update(row["ticket_id"] for row in rows)
         self.state.set_cursor(CURSOR_CHANGES, max_id)
+        return True
+
+    def _poll_mail_tickets(self, tickets):
+        """Tickets, die eine neu eingegangene Mail erzeugt hat."""
+        max_id = db.max_mail_id(self.cfg.db)
+        if max_id is None:
+            return False
+        cursor = self.state.get_cursor(CURSOR_MAIL_TICKETS)
+        if cursor is not None and max_id > cursor:
+            rows = db.mail_tickets_between(self.cfg.db, cursor, max_id)
+            if rows is None:
+                return False
+            tickets.update(row["ticket_id"] for row in rows)
+        self.state.set_cursor(CURSOR_MAIL_TICKETS, max_id)
         return True

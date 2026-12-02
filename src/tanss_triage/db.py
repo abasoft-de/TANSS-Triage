@@ -13,7 +13,11 @@ Beschreibung: Read-only-Blicke in die TANSS-MariaDB (Zugangsdaten aus
               Duplikat-Erkennung: neue Tickets und Firmenzuweisungen
               (Änderungsprotokoll entity_changes) als Trigger, die offenen
               Tickets eines Kunden und ihre Leistungen als Vergleichsdaten.
-Letzte Änderung: 2026-11-16
+              Für Mail-Tickets: die Ursprungsmail eines Tickets samt
+              Headern (mails_headers), neue Mail-Tickets als Trigger, die
+              offenen Tickets eines Systemabsenders und die Suche nach
+              Message-IDs (zeitlich eingegrenzt über mails_receivers.sent).
+Letzte Änderung: 2026-11-30
 """
 
 import email.utils
@@ -194,7 +198,8 @@ def company_changes_between(db_cfg, since_id, until_id):
 def fetch_ticket(db_cfg, ticket_id, content_limit=4000):
     """Die Vergleichsdaten eines Tickets.
 
-    Liefert ein Dict (id, company_id, title, content, created, deleted),
+    Liefert ein Dict (id, company_id, title, content, created, status_id,
+    deleted),
     ein leeres Dict, wenn es das Ticket nicht (mehr) gibt - zusammengeführte
     Tickets verschwinden ganz aus der Tabelle -, oder None, wenn die
     Datenbank nicht verfügbar ist. Die Beschreibung wird schon hier
@@ -203,7 +208,7 @@ def fetch_ticket(db_cfg, ticket_id, content_limit=4000):
     rows = _query(db_cfg, """
         SELECT ID AS id, firmenID AS company_id, ueberschrift AS title,
                LEFT(inhalt, %s) AS content, erstelltDatum AS created,
-               COALESCE(geloescht, 0) AS deleted
+               statusID AS status_id, COALESCE(geloescht, 0) AS deleted
         FROM bug WHERE ID = %s
         """, (int(content_limit), ticket_id))
     if rows is None:
@@ -267,7 +272,7 @@ def ticket_messages(db_cfg, ticket_ids, text_limit=1500):
       sie ins Zielticket mit. Erkannt am Titel "Transkript: ...".
 
     Liefert Zeilen (ticket_id, kind "mail"|"voicemail", id, date, sender,
-    text) - oder None, wenn die Datenbank nicht verfügbar ist. Welche
+    subject, text) - oder None, wenn die Datenbank nicht verfügbar ist. Welche
     davon zählen (eigene Absender, Starface, Ursprungsmail), entscheidet
     der Aufrufer.
     """
@@ -277,7 +282,7 @@ def ticket_messages(db_cfg, ticket_ids, text_limit=1500):
     placeholders = ", ".join(["%s"] * len(ticket_ids))
     rows = _query(db_cfg, """
         SELECT bm.bugID AS ticket_id, 'mail' AS kind, m.ID AS id,
-               0 AS date, m.senderEMail AS sender,
+               0 AS date, m.senderEMail AS sender, m.subject AS subject,
                LEFT(IF(m.bodyPlain <> '', m.bodyPlain, m.body), %%s) AS text,
                (SELECT h.headerValue FROM mails_headers h
                 WHERE h.mailID = m.ID AND h.headerName = 'Date')
@@ -286,7 +291,7 @@ def ticket_messages(db_cfg, ticket_ids, text_limit=1500):
         JOIN mails m ON m.ID = bm.mailID
         WHERE bm.bugID IN (%s) AND m.inbound = 'Y'
         UNION ALL
-        SELECT p.kommentarVonID, 'voicemail', p.ID, p.datum, '',
+        SELECT p.kommentarVonID, 'voicemail', p.ID, p.datum, '', '',
                LEFT(p.inhalt, %%s), NULL
         FROM posting p
         WHERE p.typID = %%s AND p.kommentarVonID IN (%s)
@@ -379,3 +384,188 @@ def fetch_assignment_labels(db_cfg, company_id=None, employee_id=None):
         if rows:
             person = format_person(rows[0])
     return kubez, person
+
+
+# -- Mail-Tickets: Ursprungsmail, Systemmails, Mailschleifen
+
+# Header, an denen automatische Antworten und der Bezug einer Mail hängen.
+# Der Vergleich in mails_headers ist nicht groß-/kleinschreibungsgenau
+# (utf8mb4_unicode_ci), "Message-Id" passt also auch.
+MAIL_HEADERS = ("Auto-Submitted", "In-Reply-To", "Message-ID", "Date",
+                "X-Autoreply", "X-Autorespond", "Precedence")
+
+_ORIGIN_MAIL_COLUMNS = """
+        m.ID AS mail_id, m.senderEMail AS sender, m.subject AS subject,
+        m.inbound AS inbound,
+        LEFT(IF(m.bodyPlain <> '', m.bodyPlain, m.body), %s) AS text"""
+
+# Eine Mail ist die Ursprungsmail ihres Tickets, wenn sie dort die
+# kleinste Mail-ID trägt - aus ihr hat TANSS das Ticket angelegt.
+_IS_FIRST_MAIL = ("m.ID = (SELECT MIN(first.mailID) FROM bug_mails first "
+                  "WHERE first.bugID = bm.bugID)")
+
+
+def _attach_headers(db_cfg, rows):
+    """Hängt jeder Zeile ihr headers-Dict (Name klein geschrieben) an."""
+    mail_ids = sorted({row["mail_id"] for row in rows or []})
+    if not mail_ids:
+        return rows
+    marks = ", ".join(["%s"] * len(mail_ids))
+    names = ", ".join(["%s"] * len(MAIL_HEADERS))
+    headers = _query(db_cfg, """
+        SELECT mailID AS mail_id, headerName AS name,
+               LEFT(headerValue, 500) AS value
+        FROM mails_headers
+        WHERE mailID IN (%s) AND headerName IN (%s)
+        """ % (marks, names), (*mail_ids, *MAIL_HEADERS))
+    if headers is None:
+        return None
+    by_mail = {}
+    for header in headers:
+        by_mail.setdefault(header["mail_id"], {})[
+            (header["name"] or "").lower()] = (header["value"] or "").strip()
+    for row in rows:
+        row["headers"] = by_mail.get(row["mail_id"], {})
+    return rows
+
+
+def max_mail_id(db_cfg):
+    """Höchste Mail-ID; None, wenn DB nicht verfügbar."""
+    rows = _query(db_cfg, "SELECT COALESCE(MAX(ID), 0) AS m FROM mails", ())
+    return rows[0]["m"] if rows is not None else None
+
+
+def mail_tickets_between(db_cfg, since_id, until_id):
+    """Tickets, die eine eingehende Mail im ID-Fenster erzeugt hat."""
+    return _query(db_cfg, """
+        SELECT DISTINCT bm.bugID AS ticket_id
+        FROM mails m
+        JOIN bug_mails bm ON bm.mailID = m.ID
+        WHERE m.ID > %%s AND m.ID <= %%s AND m.inbound = 'Y' AND %s
+        """ % _IS_FIRST_MAIL, (since_id, until_id))
+
+
+def origin_mails_between(db_cfg, since_id, until_id, text_limit=6000):
+    """Wie mail_tickets_between, aber mit Mail und Ticket (Schleifen-Wache).
+
+    Liefert Zeilen (ticket_id, company_id, created, mail_id, sender,
+    subject, text, headers) in der Reihenfolge der Mail-IDs.
+    """
+    rows = _query(db_cfg, """
+        SELECT bm.bugID AS ticket_id, b.firmenID AS company_id,
+               b.erstelltDatum AS created, %s
+        FROM mails m
+        JOIN bug_mails bm ON bm.mailID = m.ID
+        JOIN bug b ON b.ID = bm.bugID
+        WHERE m.ID > %%s AND m.ID <= %%s AND m.inbound = 'Y' AND %s
+        ORDER BY m.ID
+        """ % (_ORIGIN_MAIL_COLUMNS, _IS_FIRST_MAIL),
+        (int(text_limit), since_id, until_id))
+    if rows is None:
+        return None
+    return _attach_headers(db_cfg, rows)
+
+
+def fetch_origin_mail(db_cfg, ticket_id, text_limit=20000):
+    """Die Mail, aus der ein Ticket entstand (die erste am Ticket).
+
+    Liefert ein Dict (mail_id, sender, subject, inbound, text, headers),
+    ein leeres Dict, wenn am Ticket keine Mail hängt, oder None, wenn die
+    Datenbank nicht verfügbar ist. Ob das Ticket wirklich aus ihr entstand
+    (und nicht von Hand angelegt wurde), zeigt erst der Vergleich mit
+    Betreff und Beschreibung.
+    """
+    rows = _query(db_cfg, """
+        SELECT %s
+        FROM bug_mails bm
+        JOIN mails m ON m.ID = bm.mailID
+        WHERE bm.bugID = %%s
+        ORDER BY m.ID LIMIT 1
+        """ % _ORIGIN_MAIL_COLUMNS, (int(text_limit), ticket_id))
+    if rows is None:
+        return None
+    if not rows:
+        return {}
+    rows = _attach_headers(db_cfg, rows)
+    return rows[0] if rows is not None else None
+
+
+def open_tickets_by_sender(db_cfg, company_id, sender, exclude_id, since,
+                           text_limit=20000):
+    """Offene Tickets einer Firma, die eine Mail dieses Absenders erzeugte.
+
+    Für die Systemmail-Bündelung: Zeilen (id, created, subject, text) mit
+    Betreff und Text der jeweiligen Ursprungsmail, älteste zuerst.
+    """
+    return _query(db_cfg, """
+        SELECT b.ID AS id, b.erstelltDatum AS created, m.subject AS subject,
+               LEFT(IF(m.bodyPlain <> '', m.bodyPlain, m.body), %s) AS text
+        FROM bug b
+        JOIN mails m ON m.ID = (SELECT MIN(first.mailID) FROM bug_mails first
+                                WHERE first.bugID = b.ID)
+        WHERE b.firmenID = %s AND b.statusID <> %s AND b.ID <> %s
+          AND COALESCE(b.geloescht, 0) = 0 AND b.erstelltDatum >= %s
+          AND m.inbound = 'Y' AND m.senderEMail = %s
+        ORDER BY b.ID
+        """, (int(text_limit), company_id, STATUS_DONE, exclude_id,
+              int(since), sender))
+
+
+def ticket_by_message_id(db_cfg, message_id, since):
+    """Ticket der Mail mit dieser Message-ID; 0, wenn es keine gibt.
+
+    mails_headers hat keinen Index auf dem Wert - eingegrenzt wird über
+    die Zeit: mails_receivers.sent ist der Mail-Zeitpunkt und indiziert.
+    None, wenn die Datenbank nicht verfügbar ist.
+    """
+    if not message_id:
+        return 0
+    rows = _query(db_cfg, """
+        SELECT bm.bugID AS ticket_id
+        FROM mails_receivers r
+        JOIN mails_headers h ON h.mailID = r.mailID
+                            AND h.headerName = 'Message-ID'
+        JOIN bug_mails bm ON bm.mailID = h.mailID
+        WHERE r.sent >= %s AND TRIM(h.headerValue) = %s
+        ORDER BY bm.bugID LIMIT 1
+        """, (int(since), message_id.strip()))
+    if rows is None:
+        return None
+    return rows[0]["ticket_id"] if rows else 0
+
+
+def known_message_ids(db_cfg, message_ids, since):
+    """Welche dieser Message-IDs hat TANSS schon abgeholt? (Menge)"""
+    message_ids = [value.strip() for value in message_ids or [] if value]
+    if not message_ids:
+        return set()
+    marks = ", ".join(["%s"] * len(message_ids))
+    rows = _query(db_cfg, """
+        SELECT DISTINCT TRIM(h.headerValue) AS message_id
+        FROM mails_receivers r
+        JOIN mails_headers h ON h.mailID = r.mailID
+                            AND h.headerName = 'Message-ID'
+        WHERE r.sent >= %%s AND TRIM(h.headerValue) IN (%s)
+        """ % marks, (int(since), *message_ids))
+    if rows is None:
+        return None
+    return {row["message_id"] for row in rows}
+
+
+def previous_ticket_of_sender(db_cfg, sender, before_id, since):
+    """Das jüngste ältere Ticket desselben Mail-Absenders; 0 ohne Treffer.
+
+    Für die Mailschleife: ist die erste automatische Antwort nicht über
+    ihr In-Reply-To auflösbar (die Bestätigungsmails an Kunden stehen
+    nicht in der Datenbank), dann antwortete sie auf die Bestätigung des
+    Tickets, das derselbe Absender kurz zuvor ausgelöst hat.
+    """
+    rows = _query(db_cfg, """
+        SELECT ID AS ticket_id FROM bug
+        WHERE ID < %s AND erstelltDatum >= %s AND auftraggeberEmail = %s
+          AND COALESCE(geloescht, 0) = 0
+        ORDER BY ID DESC LIMIT 1
+        """, (int(before_id), int(since), sender))
+    if rows is None:
+        return None
+    return rows[0]["ticket_id"] if rows else 0

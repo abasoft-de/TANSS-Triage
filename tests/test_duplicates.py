@@ -9,7 +9,7 @@ Beschreibung: Prüft die Duplikat-Erkennung: Betreffvergleich (Stufe 0),
               LLM und Datenbank-Lookups - samt der Fälle, in denen die
               Prüfung offen bleibt (keine Firma, ausgenommene Firma,
               generischer Starface-Betreff).
-Letzte Änderung: 2026-11-26
+Letzte Änderung: 2026-11-30
 """
 
 import json
@@ -20,7 +20,8 @@ from tanss_triage.duplicates import (
     SHORTLIST_SCHEMA, SHORTLIST_SYSTEM_PROMPT, VERDICT_SCHEMA,
     VERDICT_SYSTEM_PROMPT, DuplicateChecker, build_comment,
     build_detail_prompt, build_shortlist_prompt, clean_mail_text,
-    clean_transcript_text, clip_text, exact_title_matches, group_messages,
+    clean_transcript_text, clip_text, compact_form, exact_title_matches,
+    group_messages,
     is_informative_service, item_key, mentioned_ticket_matches,
     normalize_title, parse_shortlist, parse_verdict, select_services,
     series_reason, split_services)
@@ -272,6 +273,20 @@ def test_group_messages_filters_and_marks_origin():
         (False, "Zweiter Anruf, Labor geht nicht.")]
 
 
+def test_mime_remains_never_reach_the_prompt():
+    raw = ("--part\nContent-Type: text/plain; charset=\"utf-8\"\n"
+           "Content-Transfer-Encoding: quoted-printable\n\n"
+           "Message: Battery voltage low war=ning : 0.72 Volt\n\n"
+           "--part\nContent-Type: application/octet-stream; "
+           "name=\"SystemReport.xml\"\nContent-Transfer-Encoding: base64\n\n"
+           + "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4NCjw/eG1s\n"
+           * 20 + "L1Jvb3Q+DQo=\n--part--\n")
+    for cleaned in (compact_form(raw), clean_mail_text(raw)):
+        assert "low warning : 0.72 Volt" in cleaned
+        assert "PD94bWwg" not in cleaned and "L1Jvb3Q" not in cleaned
+        assert "Content-Type" not in cleaned and "--part" not in cleaned
+
+
 def test_form_header_is_compacted_for_display_only():
     ticket = {"id": 1, "created": NOW, "content": FORM_MAIL}
     rows = [_mail(1, 10, FORM_MAIL, "kunde@tele-x.abasoft-gmbh.de"),
@@ -501,6 +516,15 @@ def _checker(tmp_path, llm, ticket=NEW_TICKET, candidates=CANDIDATES,
                                             else []),
         clock=lambda: now)
     return checker, client, state, holder
+
+
+def test_skipped_ticket_needs_no_llm_and_counts_as_done(tmp_path):
+    llm = FakeLlm()
+    checker, client, state, _ = _checker(tmp_path, llm)
+    checker.skip_lookup = lambda ticket_id: "Systemmail (Sache der Bündelung)"
+    checker.check_ticket(260148)
+    assert llm.calls == [] and client.comments == [] and client.tags == []
+    assert state.detail(item_key(260148)) == "Systemmail (Sache der Bündelung)"
 
 
 def test_no_candidates_means_no_llm_call(tmp_path):
@@ -834,3 +858,51 @@ def test_failed_tickets_respects_prefix_age_and_attempts(tmp_path):
     assert state.failed_tickets("dup:", min_age_seconds=600) == []
     state.forget("dup:1")
     assert state.failed_tickets("dup:") == []
+
+
+
+# -- Tickets, deren Beschreibung die Mail-Triage ersetzt hat ----------------
+
+def test_first_mail_at_creation_time_is_the_origin():
+    ticket = {"id": 1, "created": NOW,
+              "content": "Fr. Beispiel meldet einen Druckerfehler."}
+    rows = [
+        {"ticket_id": 1, "kind": "mail", "id": 10, "date": NOW - 30,
+         "sender": "praxis@example.org", "subject": "Drucker",
+         "text": "Guten Tag, unser Drucker am Empfang druckt seit heute "
+                 "nicht mehr. Siehe Ticket 260101."},
+        {"ticket_id": 1, "kind": "mail", "id": 11, "date": NOW + 2 * HOUR,
+         "sender": "praxis@example.org", "subject": "Nachtrag",
+         "text": "Nachtrag: es betrifft auch den Drucker im Labor."},
+    ]
+    mails = group_messages(rows, {1: ticket})[1]["mails"]
+    assert [mail["origin"] for mail in mails] == [True, False]
+    assert "Ticket 260101" in mails[0]["raw"]
+    assert mails[0]["raw"].startswith("Drucker\n")
+
+
+def test_first_mail_long_after_creation_is_not_the_origin():
+    ticket = {"id": 1, "created": NOW, "content": "Von Hand angelegt."}
+    rows = [{"ticket_id": 1, "kind": "mail", "id": 10,
+             "date": NOW + 5 * HOUR, "sender": "praxis@example.org",
+             "text": "Wir haben dazu noch eine Frage zum Drucker."}]
+    mail, = group_messages(rows, {1: ticket})[1]["mails"]
+    assert mail["origin"] is False
+
+
+def test_ticket_number_in_origin_mail_counts_for_stage_zero(tmp_path):
+    llm = FakeLlm()
+    ticket = dict(NEW_TICKET, created=NOW,
+                  title="Konnektor meldet Zertifikatsfehler -> RR",
+                  content="Fr. Beispiel meldet erneut den Fehler.")
+    messages = [{"ticket_id": 260148, "kind": "mail", "id": 900,
+                 "date": NOW - 20, "sender": "praxis@example.org",
+                 "subject": "AW: [abasoft-Ticket #260101] Konnektor",
+                 "text": "Der Fehler ist leider wieder da."}]
+    checker, client, state, _ = _checker(tmp_path, llm, ticket=ticket,
+                                         messages=messages)
+    checker.check_ticket(260148)
+    assert llm.calls == []
+    (_, title, body, _), = client.comments
+    assert title == "Potenzielles Duplikat von Ticket #260101"
+    assert "nennt die Ticketnummer #260101" in body

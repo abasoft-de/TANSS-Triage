@@ -4,7 +4,9 @@ Transkribiert Sprachnachrichten aus TANSS-Tickets mit lokalem Whisper und
 bereitet Starface-Voicemail-Tickets automatisch auf: Transkript als
 Kommentar, Betreff und Beschreibung per LLM, Firma und Melder per
 Rufnummernvergleich. Außerdem markiert es **potenzielle Ticket-Duplikate**
-beim selben Kunden.
+beim selben Kunden, bereitet **Mail-Tickets** genauso auf, schließt **leere
+Sprachnachrichten**, bündelt **gleichartige Systemmails** und stoppt
+**Mailschleifen** mit Autorespondern.
 
 Version: siehe [VERSION](VERSION) - Änderungen: [CHANGELOG.md](CHANGELOG.md)
 
@@ -83,7 +85,11 @@ neue Tickets, die schon bei einer Firma liegen (von Kolleg*innen direkt
 beim Kunden angelegt, Tabelle `bug`), und Firmenzuweisungen aus dem
 TANSS-Änderungsprotokoll (`entity_changes`, Feld `companyId` - so kommen
 Mail-Tickets, die mit Firma 0 entstehen, und die von TANSS-Triage selbst
-zugeordneten Starface-Tickets). Geprüft wird in drei Stufen:
+zugeordneten Starface-Tickets). **Tickets aus Systemmails** (Monitoring,
+Backup, Hardware-Alarme - nach Absender, Header oder LLM-Urteil der
+Mail-Triage) prüft sie nicht: die sind Sache der
+[Bündelung](#gleichartige-systemmails-bündeln), solange die eingeschaltet
+ist. Geprüft wird in drei Stufen:
 
 0. **Ohne LLM-Aufruf**, beides gilt direkt als Duplikat:
    - Das neue Ticket **nennt die Nummer** eines offenen Tickets desselben
@@ -209,6 +215,172 @@ Was man wissen sollte:
   als Duplikat, solange das Vorgänger-Ticket offen ist; Zweigstellen
   eines Kunden werden nicht übergreifend verglichen.
 
+## Mail-Tickets aufbereiten
+
+Tickets, die TANSS aus einer eingegangenen E-Mail anlegt, tragen den
+Mail-Betreff und den rohen Mailtext - bei Mails aus dem Supportformular
+also eine Rubrik ("EVA-Fragen - DMP") und einen Text mit Warnbanner,
+Formularkopf und Signatur. TANSS-Triage gibt ihnen Betreff und
+Beschreibung im Stil der Hotline, so wie den Starface-Tickets
+(`[mail_triage]`, braucht ein LLM):
+
+- **Auslöser:** eine neue eingehende Mail, die die erste Mail ihres Tickets
+  ist (`mails`/`bug_mails`). Beim ersten Start wird nur der Cursor gesetzt.
+- **Was unangetastet bleibt:** Starface-Mails (laufen über das Transkript),
+  automatische Antworten (Abwesenheit, Bounces), die Absender aus
+  `exclude_senders`, eigene Absender, Tickets ausgenommener Firmen (ABASTU)
+  und erledigte Tickets. Stuft das LLM eine Mail als sonstige Automatik ein
+  (Newsletter, fremde Eingangsbestätigung), ändert sich ebenfalls nichts.
+- **Systemmeldungen** (Systemabsender aus `[system_mails] senders`,
+  `Auto-Submitted: auto-generated` oder laut LLM: Hardware-Alarm,
+  Monitoring, Backup, Updates): Der Betreff bleibt der der Meldung - an ihm
+  erkennen die Kolleg*innen den Alarm, und die Bündelung braucht ihn. Die
+  Beschreibung wird zu ein, zwei Sätzen plus Zeilen wie "Gerät: ...",
+  "Seriennummer: ...", "Schweregrad: ...", "Verwaltung: ..." und zuletzt
+  "Meldung: ..." mit dem Kern der Meldung im Original. Ausschalten mit
+  `system_mails = false`.
+- **MIME im Mailtext:** Manche Geräte (iRMC/RMManager) kommen so bei TANSS
+  an, dass das ganze MIME-Gerüst im Text steht - mit quoted-printable und
+  dem `SystemReport.xml` als base64 (über 400 kB). Das wird überall
+  bereinigt, wo Mailtext verarbeitet wird (`mime_text.py`) - vor jedem
+  LLM-Aufruf, in der Duplikatprüfung und im Textvergleich der Bündelung;
+  der Anhang wird entpackt und als internes
+  Dokument ans Ticket geladen, bevor die Beschreibung ersetzt wird, mit
+  dem Verarbeitungszeitpunkt im Namen
+  (`SystemReport_2026-12-02_09-49-36.xml`, in derselben Sekunde weiter mit
+  `_2`, `_3` ...). Ein Part ohne abschließende MIME-Grenze gilt als
+  abgeschnitten und wird nicht entpackt.
+- **Überschreib-Schutz je Feld:** Der Betreff wird nur ersetzt, solange er
+  dem der Mail entspricht, die Beschreibung nur, solange sie der Mailtext
+  ist. Was Kolleg*innen schon angepasst haben, bleibt.
+- **Ergebnis:** Betreff nach denselben Regeln wie bei Sprachnachrichten
+  (Telegrammstil, Hausabkürzungen, "-> RR ..."), Beschreibung mit 1-3 Sätzen
+  und Zeilen wie "Absenderin: ...", "Rückruf unter: ...", "Arbeitsplatz:
+  ...". Genannte Ticketnummern bleiben als "Bezug: Ticket #..." erhalten.
+  Die Originalmail hängt weiter am Ticket.
+- Zugangsdaten werden vor dem LLM-Aufruf geschwärzt (`[masking]`).
+
+In beiden Aufbereitungen (Sprachnachricht und Mail) nennt die Beschreibung
+die Person beim Namen ("Fr. Müller meldet ...", "Dr. Muster bittet ...");
+nur ohne Namen steht dort "Anrufer"/"Anruferin" bzw.
+"Absender"/"Absenderin", passend gebeugt.
+
+## Leere Sprachnachrichten schließen
+
+Aufgelegt oder nur Piepton: Ist die Aufnahme leer ("Sprachnachricht ohne
+Inhalt") und kürzer als `max_seconds` (Default 10), legt TANSS-Triage eine
+Leistung an und setzt das Ticket auf erledigt (`[empty_voicemail]`).
+
+- Leistung: Typ "01 EVA Anwenderfragen" (55), 0 Minuten, Abrechnungstyp 1
+  ("Arbeitszeit (Mo-Fr 8.00-20.00)"), intern, Techniker ist der
+  API-Benutzer, Text z. B. "Sprachnachricht ohne Inhalt (4 s) - automatisch
+  geschlossen." War der Anrufer keiner Firma zuzuordnen, gehen Ticket und
+  Leistung an `fallback_company_id` (ABASTU).
+- Geschlossen wird nur, wenn **jede** Aufnahme des Tickets leer war, der
+  Betreff noch der generische von Starface war und der Status noch "neu"
+  oder "gesichtet" ist.
+- Scheitert die Leistung oder das Schließen, bleibt das Ticket offen und
+  das Log sagt warum.
+
+## Gleichartige Systemmails bündeln
+
+Monitoring-, Backup- und Gerätemeldungen erzeugen je Mail ein Ticket.
+Kommt dieselbe Meldung noch einmal, führt TANSS-Triage das neue Ticket in
+das schon offene derselben Art zusammen (`[system_mails]`, ohne LLM):
+
+- **Systemmail** ist, was von einem Absender aus `senders` kommt (und nicht
+  in `exclude_senders` steht), den Header `Auto-Submitted: auto-generated`
+  trägt oder von der Mail-Triage als maschinell erzeugt eingestuft wurde.
+  Automatische Antworten (Abwesenheit, Bounces) zählen nicht.
+- **Gleichartig** heißt: derselbe Absender bei derselben Firma, Betreff und
+  Text zu mindestens `similarity_percent` (90) gleich. Verglichen wird
+  wortweise; Zeitstempel, Zähler und Messwerte sind ausgeblendet,
+  Kennungen (Seriennummern, Gerätenamen) nicht - zwei Geräte bleiben zwei
+  Tickets. Ist der Betreff derselbe, genügt für den Text
+  `same_subject_percent` (75): Statusreports mit wechselnden Einzelheiten.
+- **Ziel** ist das älteste passende offene Ticket, höchstens `max_age_days`
+  alt. Ein anderer Ereignistyp desselben Geräts ("Temperature exceeded" /
+  "operational again") bleibt ein eigenes Ticket.
+- Es gibt keinen Kommentar - die Mail erscheint im Verlauf des Zieltickets.
+  Das Journal nennt Quelle, Ziel und Ähnlichkeit.
+- Grenze: Ein wiederholter Alarm erscheint dann nicht mehr als neues
+  Ticket. Liegt das offene Ticket unbeachtet, fällt die Wiederholung
+  weniger auf.
+
+## Mailschleifen
+
+TANSS bestätigt jedes neue Mail-Ticket per Mail ("Ihr Ticket wurde
+automatisch erfasst"). Der Versand läuft über Exchange Online; dort lässt
+sich für TANSS-Mails kein Auto-Response-Header setzen. Antwortet ein
+Autoresponder des Kunden auf die Bestätigung, legt TANSS daraus wieder ein
+Ticket an und bestätigt es - ein Ticket pro Minute.
+
+Die Schleifen-Wache (`[mail_loop]`, eigener Thread) unterbricht das:
+
+1. **Erkennung** in der TANSS-Datenbank, alle `detect_interval_seconds`:
+   Eine Wache für einen Absender beginnt, sobald eine Mail mit
+   Auto-Antwort-Header ein Ticket erzeugt hat - oder, für Autoresponder
+   ohne Header, sobald derselbe Absender innerhalb von `watch_minutes` zum
+   zweiten Mal mit einer gleichartigen Mail ein Ticket erzeugt.
+2. **Abfangen**: Solange eine Wache läuft, liest das Programm das Postfach
+   alle `poll_interval_seconds` über Microsoft Graph. Eine Mail des
+   bewachten Absenders wird in den Ordner `quarantine_folder` verschoben
+   (er wird angelegt, wenn er fehlt), wenn sie eine automatische Antwort
+   ist: Sie trägt einen Auto-Antwort-Header (`Auto-Submitted`,
+   `X-Autoreply`, `X-Autorespond`, `Precedence: auto_reply`) - oder, bei
+   Autorespondern ohne Header, Betreff und Text gleichen der Schleifenmail
+   zu `similarity_percent`. Zeitstempel in Betreff und Text stören den
+   Vergleich nicht. Alles andere von diesem Absender bleibt liegen, auch
+   eine von Hand geschriebene Antwort auf eine Ticket-Mail. Jeder Fang
+   verlängert die Wache.
+3. **Aufräumen** in TANSS: Die schon entstandenen Schleifentickets werden
+   ins Originalticket zusammengeführt; dort steht ein interner Kommentar
+   "Mailschleife erkannt" mit Absender, zusammengeführten Tickets und den
+   abgefangenen Mails (Zeit, Betreff). Der Inhalt der abgefangenen Mails
+   bleibt im Quarantäne-Ordner. Originalticket ist das Ticket, auf dessen
+   Mail die erste Schleifenmail antwortete; lässt es sich nicht ermitteln,
+   das erste Schleifenticket.
+
+Wettlauf: TANSS holt das Postfach minütlich ab, die Auto-Antwort kommt
+Sekunden nach der Bestätigung. Liegt die Erkennung ungünstig zum Abholtakt,
+holt TANSS eine Antwort mehr ab; das zusätzliche Ticket wird dann
+zusammengeführt. Antwortet ein Autoresponder nur einmal je Absender, läuft
+die Wache nach `watch_minutes` leer aus.
+
+### Graph-Zugang einrichten
+
+Die Wache meldet sich als Anwendung mit Zertifikat an (kein Client-Secret).
+
+1. Schlüsselpaar auf dem TANSS-Server erzeugen, im Projektverzeichnis:
+
+   ```bash
+   openssl req -x509 -newkey rsa:2048 -nodes -days 730 \
+       -subj "/CN=tanss-triage" -keyout graph-key.pem -out graph-cert.pem
+   chmod 600 graph-key.pem
+   ```
+
+2. Im Entra Admin Center eine App-Registrierung anlegen (ein Mandant, keine
+   Umleitungs-URI). Unter "Zertifikate & Geheimnisse" `graph-cert.pem`
+   hochladen - nur das Zertifikat, der Schlüssel verlässt den Server nicht.
+3. Unter "API-Berechtigungen" Microsoft Graph, Anwendungsberechtigung
+   `Mail.ReadWrite` hinzufügen und die Administratoreinwilligung erteilen.
+4. Den Zugriff in Exchange Online auf das eine Postfach beschränken - ohne
+   Beschränkung gilt `Mail.ReadWrite` für alle Postfächer des Mandanten.
+   Das geht mit einer Application Access Policy
+   (`New-ApplicationAccessPolicy -AccessRight RestrictAccess ...`) oder mit
+   RBAC for Applications.
+5. In der `config.toml` `[graph]` ausfüllen (Mandanten-ID, Anwendungs-ID,
+   Postfach) und prüfen:
+
+   ```bash
+   python -m tanss_triage --graph-check --dry-run   # anmelden, Postfach lesen
+   python -m tanss_triage --graph-check             # legt den Quarantäne-Ordner an
+   ```
+
+6. `[mail_loop] enabled = true` setzen und den Dienst neu starten. `folder`
+   muss der Ordner sein, den TANSS abholt (in TANSS am Postfach
+   eingestellt).
+
 ## Einrichtung
 
 ### 1. Abhängigkeiten
@@ -249,6 +421,9 @@ cp config.example.toml config.toml   # Verhalten anpassen (optional)
   bearbeiten" und "Ticket-System: Deadline bearbeiten" (Praxisausfall) sowie
   "Ticket-System: Tickets anzeigen (alle Abteilungen)" - sonst bleiben ihm
   Tickets verborgen, die schon einer Abteilung zugewiesen sind.
+- Für 0.11.0 kommen dazu: Tickets zusammenführen (Systemmails,
+  Mailschleifen), Leistungen anlegen und Tickets schließen (leere
+  Sprachnachrichten).
 - Für den Mehrfach-Firmen-Check liest das Programm `~/.my.cnf` (dieselbe
   Datei wie der MCP-Server, User `tanssuser`, read-only). Fehlt sie, werden
   Ansprechpartner-Treffer sicherheitshalber nicht zugeordnet. Denselben
@@ -271,7 +446,8 @@ journalctl -u tanss-triage -f
 
 Ausrollen von der Windows-Entwicklung aus: `.\deploy.ps1 -Server <host>`
 (kopiert Quellen nach `/home/tanss/listings/TANSS-Triage`, lässt `.env`,
-`config.toml` und `state.db` auf dem Server unangetastet).
+`config.toml`, `state.db` und die Graph-Schlüssel `*.pem` auf dem Server
+unangetastet).
 
 ## Bedienung
 
@@ -281,6 +457,9 @@ python -m tanss_triage --ticket 250312 --dry-run   # ein Ticket testweise (schre
 python -m tanss_triage --ticket 250312    # ein Ticket scharf nachziehen
 python -m tanss_triage --duplicate 260148 --dry-run   # Duplikatprüfung testweise (schreibt nichts)
 python -m tanss_triage --duplicate 260148  # Duplikatprüfung scharf, auch wenn schon geprüft
+python -m tanss_triage --mail-ticket 261174 --dry-run # Mail-Ticket testweise aufbereiten (schreibt nichts)
+python -m tanss_triage --mail-ticket 261174  # Mail-Ticket scharf, auch wenn schon bearbeitet
+python -m tanss_triage --graph-check --dry-run  # Graph-Zugang prüfen (legt nichts an)
 python -m tanss_triage --identify 07432994360      # Rufnummernauflösung ansehen
 python -m tanss_triage --mail 356324       # Mail samt Anhängen zeigen (Diagnose)
 ```

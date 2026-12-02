@@ -12,7 +12,7 @@ Beschreibung: Merkt sich in einer SQLite-Datei, welche Audio-Quellen schon
               "dup:260148" (Duplikatprüfung eines Tickets).
               Fehlversuche werden gezählt, damit eine kaputte Datei nicht
               endlos wiederholt wird.
-Letzte Änderung: 2026-11-16
+Letzte Änderung: 2026-11-30
 """
 
 import sqlite3
@@ -23,7 +23,8 @@ MAX_ATTEMPTS = 3
 
 
 class State:
-    """SQLite-Zustand; ein Lock genügt, es schreibt nur der Worker."""
+    """SQLite-Zustand hinter einem Lock - Poller, Worker und
+    Schleifen-Wache greifen aus drei Threads zu."""
 
     def __init__(self, db_path):
         self._lock = threading.Lock()
@@ -76,6 +77,14 @@ class State:
                 "SELECT attempts FROM processed WHERE item_key = ?",
                 (str(item_key),)).fetchone()
         return row[0] if row else 0
+
+    def detail(self, item_key):
+        """Vermerk eines erledigten Eintrags; "" wenn es keinen gibt."""
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT detail FROM processed WHERE item_key = ? "
+                "AND status = 'done'", (str(item_key),)).fetchone()
+        return (row[0] or "") if row else ""
 
     def mark_done(self, item_key, ticket_id, detail=""):
         self._write(item_key, ticket_id, "done", detail)

@@ -2,6 +2,8 @@
 Usage: python -m tanss_triage                        # Dauerbetrieb (Polling)
        python -m tanss_triage --ticket 250312 --dry-run
        python -m tanss_triage --duplicate 260148 --dry-run
+       python -m tanss_triage --mail-ticket 261174 --dry-run
+       python -m tanss_triage --graph-check --dry-run
        python -m tanss_triage --identify 07432994360
        python -m tanss_triage --mail 356324
 
@@ -9,12 +11,15 @@ Autor: SO, (c) abasoft GmbH 2026-09-10
 Datei: cli.py
 Beschreibung: Kommandozeile von TANSS-Triage. Ohne Optionen startet der
               Dauerbetrieb: ein Poller fragt die TANSS-Datenbank im
-              konfigurierten Intervall nach neuen Sprachaufnahmen und nach
-              Tickets, die erstmals bei einer Firma liegen
-              (Duplikat-Erkennung), und ein Worker arbeitet beides
-              sequenziell ab; sauberes Ende bei SIGTERM/SIGINT (systemd).
-              Die übrigen Kommandos sind Einzelläufe für Test und Diagnose.
-Letzte Änderung: 2026-11-16
+              konfigurierten Intervall nach neuen Sprachaufnahmen, nach
+              Tickets aus neu eingegangenen Mails (Betreff/Beschreibung,
+              Bündelung von Systemmails) und nach Tickets, die erstmals bei
+              einer Firma liegen (Duplikat-Erkennung); ein Worker arbeitet
+              alles sequenziell ab. Daneben läuft - wenn eingerichtet - die
+              Mailschleifen-Wache in einem eigenen Thread. Sauberes Ende
+              bei SIGTERM/SIGINT (systemd). Die übrigen Kommandos sind
+              Einzelläufe für Test und Diagnose.
+Letzte Änderung: 2026-11-30
 """
 
 import argparse
@@ -23,20 +28,27 @@ import logging
 import signal
 import sys
 import threading
+import time
+from types import SimpleNamespace
 
 from . import __version__
+from . import db
 from .assigner import multi_company_checker
 from .config import load_config
 from .db import (fetch_assignment_labels, fetch_mail_attachments,
-                 fetch_ticket, open_company_tickets, phone_number_roles,
-                 ticket_messages, ticket_services)
+                 fetch_origin_mail, fetch_ticket, open_company_tickets,
+                 open_tickets_by_sender, phone_number_roles, ticket_messages,
+                 ticket_services)
 from .duplicates import DuplicateChecker
 from .llm import build_llm
 from .logging_setup import setup_logging
+from .mail_loop import MailLoopGuard
+from .mail_triage import MailTriager
 from .masking import configure as configure_masking
 from .poller import Poller
 from .processor import Processor
 from .state import State
+from .system_mails import SystemMailMerger, is_automatic
 from .tanss_client import TanssClient
 from .transcriber import Transcriber
 from .worker import Worker, new_queue
@@ -47,20 +59,29 @@ LOG = logging.getLogger("tanss_triage.cli")
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="tanss-triage",
-        description="Transkribiert Sprachnachrichten aus TANSS-Tickets und "
-                    "bereitet Starface-Tickets auf.")
+        description="Transkribiert Sprachnachrichten aus TANSS-Tickets, "
+                    "bereitet Starface- und Mail-Tickets auf und hält "
+                    "Duplikate, Systemmail-Serien und Mailschleifen in "
+                    "Schach.")
     parser.add_argument("--version", action="version",
                         version="tanss-triage %s" % __version__)
     parser.add_argument("--config", metavar="PFAD",
                         help="Pfad zur config.toml (Default: Projektstamm)")
     parser.add_argument("--dry-run", action="store_true",
-                        help="nichts in TANSS schreiben, nur loggen")
+                        help="nichts in TANSS oder im Postfach ändern, nur "
+                             "loggen")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--ticket", type=int, metavar="ID",
                       help="nur dieses Ticket verarbeiten und beenden")
     mode.add_argument("--duplicate", type=int, metavar="ID",
                       help="nur dieses Ticket auf Duplikate prüfen und "
                            "beenden (auch wenn es schon geprüft wurde)")
+    mode.add_argument("--mail-ticket", type=int, metavar="ID",
+                      help="nur dieses Mail-Ticket aufbereiten (Betreff/"
+                           "Beschreibung, Systemmail-Bündelung) und beenden")
+    mode.add_argument("--graph-check", action="store_true",
+                      help="Graph-Zugang prüfen: anmelden, Postfach lesen, "
+                           "Quarantäne-Ordner suchen bzw. anlegen")
     mode.add_argument("--identify", metavar="NUMMER",
                       help="Rufnummer auflösen und die rohe Antwort zeigen")
     mode.add_argument("--mail", type=int, metavar="ID",
@@ -85,12 +106,15 @@ def build_processor(cfg, client, state, llm):
             cfg.db, number, company_id))
 
 
-def build_duplicate_checker(cfg, client, state, llm):
+def build_duplicate_checker(cfg, client, state, llm, merger=None):
+    """Duplikatprüfung; mit merger lässt sie Systemmail-Tickets aus - die
+    sind Sache der Bündelung."""
     return DuplicateChecker(
         cfg=cfg,
         client=client,
         llm=llm,
         state=state,
+        skip_lookup=merger.system_ticket_reason if merger else None,
         ticket_lookup=lambda ticket_id: fetch_ticket(cfg.db, ticket_id),
         candidates_lookup=lambda company_id, exclude_id: open_company_tickets(
             cfg.db, company_id, exclude_id, cfg.duplicates.max_candidates),
@@ -100,14 +124,61 @@ def build_duplicate_checker(cfg, client, state, llm):
                                                            ticket_ids))
 
 
+def build_mail_triager(cfg, client, state, llm):
+    return MailTriager(
+        cfg=cfg, client=client, llm=llm, state=state,
+        origin_lookup=lambda ticket_id: fetch_origin_mail(cfg.db, ticket_id))
+
+
+def build_system_mail_merger(cfg, client, state, triager):
+    return SystemMailMerger(
+        cfg=cfg, client=client, state=state,
+        ticket_lookup=lambda ticket_id: fetch_ticket(cfg.db, ticket_id),
+        origin_lookup=lambda ticket_id: fetch_origin_mail(cfg.db, ticket_id),
+        candidates_lookup=lambda company_id, sender, exclude_id, since:
+            open_tickets_by_sender(cfg.db, company_id, sender, exclude_id,
+                                   since),
+        automatic_lookup=triager.judged_automatic)
+
+
+def build_graph(cfg):
+    """Graph-Client - oder None, wenn die Schleifen-Wache aus ist."""
+    if not cfg.mail_loop.enabled:
+        return None
+    from .graph import GraphClient
+    return GraphClient(cfg.graph)
+
+
+def build_mail_loop_guard(cfg, client, state, enqueue):
+    lookups = SimpleNamespace(
+        max_mail_id=lambda: db.max_mail_id(cfg.db),
+        origin_mails_between=lambda since, until: db.origin_mails_between(
+            cfg.db, since, until),
+        known_message_ids=lambda ids, since: db.known_message_ids(
+            cfg.db, ids, since),
+        ticket_by_message_id=lambda message_id, since:
+            db.ticket_by_message_id(cfg.db, message_id, since),
+        previous_ticket_of_sender=lambda sender, before_id, since:
+            db.previous_ticket_of_sender(cfg.db, sender, before_id, since),
+        fetch_origin_mail=lambda ticket_id: fetch_origin_mail(cfg.db,
+                                                              ticket_id))
+    return MailLoopGuard(cfg=cfg, state=state, graph=build_graph(cfg),
+                         client=client, enqueue=enqueue, lookups=lookups)
+
+
 def serve(cfg, client):
-    """Dauerbetrieb: Poll-Schleife + Worker, Ende per Signal."""
+    """Dauerbetrieb: Poll-Schleife + Worker (+ Schleifen-Wache), Ende per
+    Signal."""
     state = State(cfg.state.db_path)
     llm = build_llm(cfg.llm)
     processor = build_processor(cfg, client, state, llm)
-    checker = build_duplicate_checker(cfg, client, state, llm)
+    triager = build_mail_triager(cfg, client, state, llm)
+    merger = build_system_mail_merger(cfg, client, state, triager)
+    checker = build_duplicate_checker(cfg, client, state, llm, merger)
     if cfg.duplicates.enabled and not checker.active:
         LOG.info("Duplikat-Erkennung ruht - sie braucht ein LLM.")
+    if cfg.mail_triage.enabled and not triager.active:
+        LOG.info("Mail-Triage ruht - sie braucht ein LLM.")
 
     def handle_audio(ticket_id):
         """Audio verarbeiten, danach dasselbe Ticket auf Duplikate prüfen.
@@ -126,6 +197,22 @@ def serve(cfg, client):
                           ticket_id)
         checker.check_ticket(ticket_id)
 
+    def handle_mail(ticket_id):
+        """Mail-Ticket aufbereiten, dann gleichartige Systemmails bündeln.
+
+        Die Reihenfolge zählt: die Bündelung nutzt das Urteil der Triage,
+        ob die Mail maschinell erzeugt ist.
+        """
+        triager.process_ticket(ticket_id)
+        merger.process_ticket(ticket_id)
+
+    def handle_duplicate(ticket_id):
+        """Duplikatprüfung - bei Systemmails vorher die Bündelung, die auf
+        die Firmenzuweisung gewartet hat."""
+        if merger.process_ticket(ticket_id):
+            return
+        checker.check_ticket(ticket_id)
+
     work_queue = new_queue()
     worker = Worker(work_queue)
     worker.start()
@@ -133,9 +220,11 @@ def serve(cfg, client):
         cfg, state,
         enqueue=lambda ticket_id: work_queue.put((handle_audio, ticket_id)),
         enqueue_duplicate=(
-            (lambda ticket_id: work_queue.put((checker.check_ticket,
-                                               ticket_id)))
-            if checker.active else None))
+            (lambda ticket_id: work_queue.put((handle_duplicate, ticket_id)))
+            if checker.active else None),
+        enqueue_mail=(
+            (lambda ticket_id: work_queue.put((handle_mail, ticket_id)))
+            if (triager.active or merger.active) else None))
 
     stop_event = threading.Event()
 
@@ -146,10 +235,25 @@ def serve(cfg, client):
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
 
+    guard = build_mail_loop_guard(
+        cfg, client, state,
+        enqueue=lambda handler, payload: work_queue.put((handler, payload)))
+    guard_thread = None
+    if guard.active:
+        guard_thread = threading.Thread(target=guard.run, args=(stop_event,),
+                                        name="mail-loop", daemon=True)
+        guard_thread.start()
+
+    def switch(active):
+        return "an" if active else "aus"
+
     LOG.info("tanss-triage %s bereit (Polling alle %ds, LLM: %s, "
-             "Whisper: %s, Duplikat-Erkennung: %s%s).", __version__,
-             cfg.polling.interval_seconds, cfg.llm.resolved_provider(),
-             cfg.whisper.model, "an" if checker.active else "aus",
+             "Whisper: %s, Duplikat-Erkennung: %s, Mail-Triage: %s, "
+             "Systemmail-Bündelung: %s, Schleifen-Wache: %s%s).",
+             __version__, cfg.polling.interval_seconds,
+             cfg.llm.resolved_provider(), cfg.whisper.model,
+             switch(checker.active), switch(triager.active),
+             switch(merger.active), switch(guard.active),
              ", dry-run" if cfg.dry_run else "")
     while not stop_event.is_set():
         try:
@@ -159,7 +263,48 @@ def serve(cfg, client):
                           "im Intervall.")
         stop_event.wait(cfg.polling.interval_seconds)
 
+    if guard_thread is not None:
+        guard_thread.join(timeout=10)
     worker.stop()
+    return 0
+
+
+def graph_check(cfg):
+    """Prüft den Graph-Zugang und zeigt die jüngsten Mails des Postfachs."""
+    from .graph import GraphClient, GraphError
+    problems = cfg.graph_problems()
+    if problems:
+        for problem in problems:
+            print("KONFIGURATION:", problem, file=sys.stderr)
+        return 2
+    graph = GraphClient(cfg.graph)
+    settings = cfg.mail_loop
+    try:
+        messages = graph.list_messages(settings.folder,
+                                       time.time() - 86400, top=15)
+        print("Anmeldung in Ordnung. Postfach %s, Ordner %s - %d Mails "
+              "der letzten 24 Stunden (höchstens 15):"
+              % (cfg.graph.mailbox, settings.folder, len(messages)))
+        for message in messages:
+            print("  %s  %-34.34s  %s%.60s" % (
+                time.strftime("%d.%m. %H:%M",
+                              time.localtime(message["received"])),
+                message["sender"],
+                "[auto] " if is_automatic(message["headers"]) else "",
+                message["subject"]))
+        if cfg.dry_run:
+            folder_id = graph.find_folder(settings.quarantine_folder)
+            print("Quarantäne-Ordner \"%s\": %s"
+                  % (settings.quarantine_folder,
+                     "vorhanden" if folder_id
+                     else "fehlt (wird ohne --dry-run angelegt)"))
+        else:
+            graph.ensure_folder(settings.quarantine_folder)
+            print("Quarantäne-Ordner \"%s\": vorhanden"
+                  % settings.quarantine_folder)
+    except GraphError as error:
+        print("GRAPH:", error, file=sys.stderr)
+        return 1
     return 0
 
 
@@ -169,6 +314,9 @@ def main(argv=None):
     cfg.dry_run = bool(arguments.dry_run)
     setup_logging(cfg.logging)
     configure_masking(cfg.masking.enabled, cfg.masking.keep_words)
+
+    if arguments.graph_check:
+        return graph_check(cfg)
 
     problems = cfg.check()
     if problems:
@@ -205,8 +353,10 @@ def main(argv=None):
 
     if arguments.duplicate:
         state = State(cfg.state.db_path)
-        checker = build_duplicate_checker(cfg, client, state,
-                                          build_llm(cfg.llm))
+        llm = build_llm(cfg.llm)
+        merger = build_system_mail_merger(
+            cfg, client, state, build_mail_triager(cfg, client, state, llm))
+        checker = build_duplicate_checker(cfg, client, state, llm, merger)
         if not checker.active:
             print("Die Duplikat-Erkennung ist aus: [duplicates] enabled "
                   "ist false oder es ist kein LLM konfiguriert.",
@@ -214,6 +364,17 @@ def main(argv=None):
             return 2
         # force: der Einzellauf prüft auch ein schon geprüftes Ticket.
         checker.check_ticket(arguments.duplicate, force=True)
+        return 0
+
+    if arguments.mail_ticket:
+        state = State(cfg.state.db_path)
+        triager = build_mail_triager(cfg, client, state, build_llm(cfg.llm))
+        merger = build_system_mail_merger(cfg, client, state, triager)
+        if not triager.active:
+            LOG.info("Mail-Triage ruht ([mail_triage] enabled ist false "
+                     "oder kein LLM) - nur die Systemmail-Prüfung läuft.")
+        triager.process_ticket(arguments.mail_ticket, force=True)
+        merger.process_ticket(arguments.mail_ticket, force=True)
         return 0
 
     return serve(cfg, client)

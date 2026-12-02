@@ -2,6 +2,8 @@
 .venv/
 .env
 config.toml
+# Schlüssel und Zertifikat für Microsoft Graph
+*.pem
 
 # Laufzeitzustand
 state.db

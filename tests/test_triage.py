@@ -7,7 +7,7 @@ Beschreibung: Prüft das robuste Parsen der LLM-Antwort, die Absicherung
               des Melder-Vorschlags gegen die Kandidatenliste, die Kürzung
               des Betreffs auf die Feldlänge und den Betreff-Teil des
               Systemprompts (Hausabkürzungen, leeres Transkript).
-Letzte Änderung: 2026-09-21
+Letzte Änderung: 2026-11-30
 """
 
 from tanss_triage.triage import (EMPTY_TRANSCRIPT_SUBJECT,
@@ -136,3 +136,15 @@ def test_run_triage_shortcuts_empty_transcript():
 def test_run_triage_without_llm():
     assert run_triage(None, "Hallo") is None
     assert run_triage(None, "") is None
+
+
+
+def test_prompt_names_people_and_declines_caller():
+    prompt = build_system_prompt()
+    assert "Personen in der Beschreibung" in prompt
+    assert '"Fr. Müller meldet ..."' in prompt
+    assert '"Anrufer" oder "Anruferin"' in prompt
+    assert "Die\n  Anruferin bittet" in prompt
+    # die bisherigen Betreff-Regeln stehen unverändert da
+    assert "auch wenn das Transkript sie ausspricht" in prompt
+    assert "im Transkript fallen" in prompt

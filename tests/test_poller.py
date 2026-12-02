@@ -8,12 +8,13 @@ Beschreibung: Prüft den DB-Poller: Cursor-Fortschreibung, Erstlauf mit
               nicht erreichbarer Datenbank (Cursor bleibt dann stehen).
               Dazu die Quellen der Duplikat-Erkennung: neue Tickets mit
               Firma, Firmenzuweisungen und fehlgeschlagene Prüfungen.
-Letzte Änderung: 2026-11-16
+Letzte Änderung: 2026-11-30
 """
 
 from tanss_triage import poller as poller_module
 from tanss_triage.config import Config
-from tanss_triage.poller import (CURSOR_CHANGES, CURSOR_FILES, CURSOR_MAILS,
+from tanss_triage.poller import (CURSOR_CHANGES, CURSOR_FILES,
+                                 CURSOR_MAIL_TICKETS, CURSOR_MAILS,
                                  CURSOR_TICKETS, Poller)
 from tanss_triage.state import State
 
@@ -65,6 +66,18 @@ def test_no_news_no_queries(tmp_path, monkeypatch):
     state.set_cursor(CURSOR_FILES, 50)
     poller.tick()                            # audio_mail_tickets wird nicht
     assert queued == []                      # gebraucht (None stoert nicht)
+
+
+def test_failed_voicemail_close_is_enqueued_again(tmp_path, monkeypatch):
+    poller, state, queued = _setup(tmp_path, monkeypatch)
+    state.set_cursor(CURSOR_MAILS, 100)
+    state.set_cursor(CURSOR_FILES, 50)
+    state.mark_failed("emptyclose:261352", 261352, "HTTP 400")
+    poller.tick()
+    assert queued == []                     # Wartezeit noch nicht um
+    monkeypatch.setattr(poller_module, "DUPLICATE_RETRY_SECONDS", 0)
+    poller.tick()
+    assert queued == [261352]
 
 
 def test_bug_files_filtered_for_audio(tmp_path, monkeypatch):
@@ -205,3 +218,65 @@ def test_failed_duplicate_query_keeps_cursor_but_audio_is_enqueued(
     assert duplicates == [260148]
     assert state.get_cursor(CURSOR_CHANGES) == 54500
     assert state.get_cursor(CURSOR_TICKETS) == 260150
+
+
+
+# -- Mail-Tickets ------------------------------------------------------------
+
+def _mail_setup(tmp_path, monkeypatch, *, max_mail_id=500, rows=None):
+    poller, state, queued = _setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(poller_module.db, "max_mail_id",
+                        lambda cfg: max_mail_id)
+    monkeypatch.setattr(poller_module.db, "mail_tickets_between",
+                        lambda cfg, lo, hi: rows)
+    mails = []
+    poller.enqueue_mail = mails.append
+    state.set_cursor(CURSOR_MAILS, 100)
+    state.set_cursor(CURSOR_FILES, 50)
+    return poller, state, mails
+
+
+def test_first_run_only_sets_the_mail_ticket_cursor(tmp_path, monkeypatch):
+    poller, state, mails = _mail_setup(tmp_path, monkeypatch,
+                                       rows=[{"ticket_id": 261174}])
+    poller.tick()
+    assert mails == []
+    assert state.get_cursor(CURSOR_MAIL_TICKETS) == 500
+
+
+def test_new_mail_tickets_are_enqueued(tmp_path, monkeypatch):
+    poller, state, mails = _mail_setup(
+        tmp_path, monkeypatch,
+        rows=[{"ticket_id": 261176}, {"ticket_id": 261174}])
+    state.set_cursor(CURSOR_MAIL_TICKETS, 480)
+    poller.tick()
+    assert mails == [261174, 261176]
+    assert state.get_cursor(CURSOR_MAIL_TICKETS) == 500
+
+
+def test_failed_mail_work_is_enqueued_again(tmp_path, monkeypatch):
+    poller, state, mails = _mail_setup(tmp_path, monkeypatch, rows=[])
+    state.set_cursor(CURSOR_MAIL_TICKETS, 500)
+    state.mark_failed("mailtriage:261100", 261100, "LLM weg")
+    state.mark_failed("sysmail:261101", 261101, "API weg")
+    monkeypatch.setattr(poller_module, "DUPLICATE_RETRY_SECONDS", 0)
+    poller.tick()
+    assert mails == [261100, 261101]
+
+
+def test_mail_ticket_cursor_waits_for_the_database(tmp_path, monkeypatch):
+    poller, state, mails = _mail_setup(tmp_path, monkeypatch, rows=None)
+    state.set_cursor(CURSOR_MAIL_TICKETS, 480)
+    poller.tick()
+    assert mails == [] and state.get_cursor(CURSOR_MAIL_TICKETS) == 480
+
+
+def test_without_mail_handler_no_mail_queries(tmp_path, monkeypatch):
+    poller, state, _ = _setup(tmp_path, monkeypatch)
+
+    def forbidden(*args):
+        raise AssertionError("darf nicht abgefragt werden")
+
+    monkeypatch.setattr(poller_module.db, "max_mail_id", forbidden)
+    poller.tick()
+    assert state.get_cursor(CURSOR_MAIL_TICKETS) is None

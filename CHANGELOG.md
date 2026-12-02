@@ -5,6 +5,132 @@ Alle nennenswerten Änderungen an TANSS-Triage stehen in dieser Datei.
 Das Format folgt [Keep a Changelog](https://keepachangelog.com/de/1.1.0/),
 die Versionierung folgt [SemVer](https://semver.org/lang/de/) (x.y.z).
 
+## [0.11.0] - 2026-11-30
+
+### Hinzugefügt
+
+- **Mail-Tickets aufbereiten** (`mail_triage.py`, `[mail_triage]`): Ein
+  Ticket, das TANSS aus einer eingegangenen Mail anlegt, bekommt Betreff
+  und Beschreibung im Hotline-Stil - wie Starface-Tickets über das
+  Transkript. Die Betreff-Regeln sind dieselben (jetzt ein gemeinsamer
+  Baustein, `triage.SUBJECT_RULES`).
+  - Überschreib-Schutz je Feld: der Betreff nur, solange er dem der Mail
+    entspricht, die Beschreibung nur, solange sie der Mailtext ist.
+  - Unangetastet bleiben Starface-Mails, automatische Antworten, eigene
+    Absender (`[duplicates] own_senders`), die Absender aus
+    `exclude_senders`, Tickets ausgenommener Firmen (ABASTU), erledigte
+    Tickets und was das LLM als sonstige Automatik einstuft (Antwortfeld
+    `art`: `mensch`, `systemmeldung`, `automatik`).
+  - Systemmeldungen (Systemabsender, `Auto-Submitted: auto-generated` oder
+    laut LLM) behalten ihren Betreff; nur die Beschreibung wird zu einer
+    kurzen Zusammenfassung mit Gerät, Seriennummer, Schweregrad und der
+    Meldung im Original (`system_mails = true`).
+  - MIME-Gerüst im Mailtext (`mime_text.py`): quoted-printable wird
+    aufgelöst, base64-Anhänge (z. B. `SystemReport.xml` der iRMC) werden
+    entpackt und als interne Dokumente ans Ticket geladen, mit dem
+    Verarbeitungszeitpunkt im Namen. Bei 47 von 286 Systemmails seit
+    November steckte das Gerüst im Text; aus 455 000 Zeichen wurden 531.
+    Die Bereinigung gilt überall, wo Mailtext verarbeitet wird
+    (`clean_mail_text`, `compact_form`): auch in den Prompts der
+    Duplikatprüfung und im Textvergleich der Bündelung, der sonst bei
+    iRMC-Meldungen zu drei Vierteln base64 verglich. Im Abgleich mit den
+    Handzusammenführungen seit November: 99 statt 97 von 141 getroffen,
+    keine zusätzlichen Fehlgriffe.
+  - Genannte Ticketnummern bleiben in der Beschreibung ("Bezug: Ticket
+    #..."); Zugangsdaten werden vor dem Aufruf geschwärzt.
+  - Neuer Poll-Cursor `mail_ticket_max_mail_id` (erster Lauf setzt ihn nur),
+    Einzellauf `--mail-ticket ID`.
+  - Nachgemessen an 72 echten Mail-Tickets (Antworten von Claude Sonnet):
+    alle Antworten verwertbar, Betreff im Mittel 58 Zeichen (höchstens 95).
+    Von 45 Tickets, die die Kolleg*innen von Hand umbenannt hatten, blieb
+    der LLM-Betreff bei dreien so nichtssagend wie der der Mail - dort gab
+    der Mailtext nichts her.
+- **Leere Sprachnachrichten schließen** (`[empty_voicemail]`): Ist jede
+  Aufnahme eines Starface-Tickets leer und zusammen kürzer als
+  `max_seconds` (10), legt das Programm eine Leistung an (Typ 55 "01 EVA
+  Anwenderfragen", 0 Minuten, Abrechnungstyp 1, intern, Techniker =
+  API-Benutzer) und setzt das
+  Ticket auf erledigt. Nur aus den Status "neu"/"gesichtet" und nur,
+  solange der Betreff noch der generische von Starface war. Ohne
+  zugeordnete Firma gehen Ticket und Leistung an `fallback_company_id`.
+  Scheitert die Leistung, holt der Poller das Schließen nach zehn Minuten
+  nach (höchstens drei Versuche, State-Schlüssel `emptyclose:`); ein
+  Einzellauf `--ticket ID` tut es sofort - solange das Ticket noch offen
+  ist und den Betreff "Sprachnachricht ohne Inhalt" trägt. Steht die
+  Leistung schon, wird keine zweite angelegt.
+- **Gleichartige Systemmails bündeln** (`system_mails.py`,
+  `[system_mails]`): Kommt eine Monitoring-, Backup- oder Gerätemeldung
+  noch einmal, wird das neue Ticket ins älteste offene derselben Art
+  zusammengeführt - derselbe Absender bei derselben Firma, Betreff und Text
+  zu mindestens `similarity_percent` (90) gleich, bei identischem Betreff
+  genügt für den Text `same_subject_percent` (75). Ohne LLM.
+  - Der Vergleich (`similarity.py`) blendet Zeitstempel, Zähler und
+    Messwerte aus, lässt aber Kennungen stehen (Seriennummern, Gerätenamen
+    aus Buchstaben und Ziffern): zwei Geräte bleiben zwei Tickets. Ein
+    Betreff, dem ein Gerät Einzelheiten anhängt, gilt als derselbe.
+  - Nachgemessen an den 286 Systemmails seit Anfang November: 97 der 141
+    Zusammenführungen, die die Kolleg*innen von Hand gemacht haben, hätte
+    die Regel auch gemacht (69 %). Der Rest sind andere Ereignistypen
+    desselben Vorfalls (Netzteil und Lüfter, "Temperature exceeded" und
+    "operational again") oder ein zweites Gerät - die bleiben mit Absicht
+    getrennt. Falsche Zusammenführungen fanden sich im Abgleich keine.
+- **Mailschleifen stoppen** (`mail_loop.py`, `graph.py`, `[mail_loop]`,
+  `[graph]`): TANSS bestätigt neue Mail-Tickets ohne Auto-Response-Header;
+  ein Autoresponder des Kunden antwortet, TANSS legt wieder ein Ticket an.
+  Die Schleifen-Wache (eigener Thread) erkennt das in der Datenbank - schon
+  die erste automatische Antwort, die ein Ticket erzeugt, oder die zweite
+  gleichartige Mail desselben Absenders -, liest dann das Postfach über
+  Microsoft Graph im Sekundentakt und verschiebt die nächste Schleifenmail
+  in einen Quarantäne-Ordner (wird angelegt), bevor TANSS sie abholt.
+  - Abgefangen werden nur automatische Antworten des bewachten
+    Absenders: Mails mit Auto-Antwort-Header oder - ohne Header - solche,
+    deren Betreff und Text der Schleifenmail zu `similarity_percent`
+    gleichen (Zeitstempel ausgeblendet). Von Hand geschriebene Antworten,
+    Mails, die TANSS schon hat, und alles andere bleiben liegen.
+  - Die Schleifentickets werden ins Originalticket zusammengeführt
+    (`In-Reply-To` der ersten Schleifenmail, zeitlich eingegrenzt über
+    `mails_receivers.sent`; sonst das Ticket, das derselbe Absender kurz
+    zuvor ausgelöst hat); dort steht ein interner Kommentar "Mailschleife
+    erkannt".
+  - Anmeldung an Graph als Anwendung mit Zertifikat (`msal`, kein
+    Client-Secret), Recht `Mail.ReadWrite`. Einzellauf `--graph-check`.
+    Die Wache ist zunächst aus (`enabled = false`).
+  - Durchgespielt mit den 72 Mails der EGLAMM-Schleifen vom 09. bis 26.11.:
+    jede Schleife löst bei der ersten automatischen Antwort eine Wache aus,
+    die jeweils nächste Schleifenmail wäre abgefangen worden.
+- **Namen in der Beschreibung**: Beide Aufbereitungen (Sprachnachricht und
+  Mail) nennen die Person beim Namen ("Fr. Müller meldet ..."); nur ohne
+  Namen steht "Anrufer"/"Anruferin" bzw. "Absender"/"Absenderin", passend
+  gebeugt - auch in der Zeile nach dem Anliegen.
+- `TanssClient`: `merge_tickets`, `create_support`, `current_employee_id`;
+  das tolerante Ticket-Update (`apply_ticket_update`) ist aus dem Processor
+  in den Client gewandert und kennt jetzt auch `statusId`.
+
+### Geändert
+
+- **Duplikat-Erkennung** kommt mit umgeschriebenen Mail-Tickets zurecht:
+  Die Ursprungsmail wird auch daran erkannt, dass sie die erste Mail am
+  Ticket ist und zur Anlagezeit kam (nicht mehr nur am Text der
+  Beschreibung), und die Suche nach genannten Ticketnummern liest Betreff
+  und Text der Ursprungsmail mit.
+- **Duplikat-Erkennung lässt Systemmails aus**, solange die Bündelung
+  eingeschaltet ist (Absender, Header oder LLM-Urteil der Mail-Triage):
+  zwei sich gegenseitig meldende Hardware-Alarme (Warnung und Kritisch
+  derselben Batterie) waren nur Rauschen neben der Bündelung.
+- Reihenfolge je Poll-Zyklus: Audio, dann Mail-Tickets (Aufbereitung,
+  Systemmail-Bündelung), dann Duplikatprüfung.
+- Neue Abhängigkeit `msal`.
+
+### Hinweise zum Ausrollen
+
+- Der API-Benutzer braucht zusätzlich die Rechte, Tickets
+  zusammenzuführen, Leistungen anzulegen, Tickets zu schließen und
+  Dokumente an Tickets hochzuladen.
+- `pip install .` muss in der Umgebung laufen, aus der der Dienst startet
+  (wegen `msal`).
+- Ob TANSS eine Leistung mit 0 Minuten annimmt, zeigt der erste Lauf an
+  einem Test-Ticket; sonst `[empty_voicemail] duration_minutes` anheben.
+
 ## [0.10.0] - 2026-11-26
 
 ### Hinzugefügt

@@ -8,7 +8,7 @@ Beschreibung: Konfiguration von TANSS-Triage. Secrets kommen aus der .env
               werden relativ zum Projektstamm gesucht, damit ein systemd-Dienst
               und ein manueller Aufruf dieselben Werte sehen. check() liefert
               Klartextfehler statt Ausnahmen beim Laden.
-Letzte Änderung: 2026-11-26
+Letzte Änderung: 2026-11-30
 """
 
 import os
@@ -140,6 +140,116 @@ class DuplicatesConfig:
 
 
 @dataclass
+class MailTriageConfig:
+    # Tickets, die aus einer eingegangenen Mail entstehen, bekommen Betreff
+    # und Beschreibung im Hotline-Stil (mail_triage.py). Braucht ein LLM.
+    enabled: bool = True
+    # So viele Zeichen des bereinigten Mailtexts gehen ans LLM.
+    content_limit: int = 6000
+    # Absender (Teilstring), deren Mails nie umgeschrieben werden - neben
+    # Starface, Mails mit Auto-Submitted-Header und den Systemabsendern
+    # aus [system_mails].
+    exclude_senders: list = field(default_factory=lambda: [
+        "mailer-daemon@", "postmaster@"])
+    # Systemmeldungen (Monitoring, Backup, Hardware): nur die Beschreibung
+    # wird aufbereitet - der Betreff bleibt der der Mail, an ihm erkennen
+    # die Kolleg*innen die Meldung, und die Bündelung braucht ihn.
+    system_mails: bool = True
+    # Firmen, deren Mail-Tickets unangetastet bleiben (100000 = ABASTU).
+    exclude_company_ids: list = field(default_factory=lambda: [100000])
+
+
+@dataclass
+class EmptyVoicemailConfig:
+    # Sprachnachrichten ohne Inhalt, die kürzer als max_seconds sind,
+    # werden mit einer Leistung geschlossen (aufgelegt, nur Piepton).
+    enabled: bool = True
+    max_seconds: int = 10
+    # leistungen_typ.ID (55 = "01 EVA Anwenderfragen") und Dauer in Minuten.
+    support_type_id: int = 55
+    duration_minutes: int = 0
+    # abrechnungstyp.ID - TANSS verlangt ihn (1 = "Arbeitszeit (Mo-Fr
+    # 8.00-20.00)", so buchen es die Kolleg*innen von Hand).
+    accounting_type_id: int = 1
+    # Leistung als intern kennzeichnen.
+    internal: bool = True
+    # Text der Leistung; %d wird durch die Audiodauer in Sekunden ersetzt.
+    text: str = ("Sprachnachricht ohne Inhalt (%d s) - automatisch "
+                 "geschlossen.")
+    # bug_status.ID zum Schließen und die Status, aus denen heraus
+    # geschlossen werden darf (1 = neu, 2 = gesichtet).
+    done_status_id: int = 1000
+    open_status_ids: list = field(default_factory=lambda: [1, 2])
+    # Firma für Ticket und Leistung, wenn der Anrufer nicht zuzuordnen war
+    # (100000 = ABASTU, so buchen es die Kolleg*innen von Hand).
+    fallback_company_id: int = 100000
+
+
+@dataclass
+class SystemMailsConfig:
+    # Gleichartige Systemmails (Monitoring, Backup, Gerätemeldungen) werden
+    # ins schon offene Ticket derselben Art zusammengeführt
+    # (system_mails.py). Läuft ohne LLM.
+    enabled: bool = True
+    # Betreff und Text müssen - Zeitstempel und Zähler ausgeblendet - so
+    # gleich sein.
+    similarity_percent: int = 90
+    # Ist der Betreff derselbe, genügt für den Text diese Schwelle
+    # (Statusreports mit wechselnden Einzelheiten). 0 = keine Lockerung.
+    same_subject_percent: int = 75
+    # Nur offene Tickets, die höchstens so alt sind, zählen als Ziel.
+    max_age_days: int = 30
+    # Absender (Teilstring) von Systemmails; exclude_senders nimmt davon
+    # wieder aus (Supportformular, Starface).
+    senders: list = field(default_factory=lambda: [
+        "@tele-x.abasoft-gmbh.de", "noreply", "no-reply",
+        "quarantine@messaging.microsoft.com"])
+    exclude_senders: list = field(default_factory=lambda: [
+        "kunde@tele-x.abasoft-gmbh.de", "starface@tele-x.abasoft-gmbh.de"])
+
+
+@dataclass
+class GraphConfig:
+    # Microsoft Graph für die Schleifen-Wache: Anmeldung als Anwendung mit
+    # Zertifikat (kein Client-Secret). Die PEM-Dateien liegen relativ zum
+    # Projektstamm; der private Schlüssel gehört nur dem Dienstkonto.
+    tenant_id: str = ""
+    client_id: str = ""
+    private_key_file: str = "graph-key.pem"
+    certificate_file: str = "graph-cert.pem"
+    mailbox: str = "tanss@abasoft.de"
+    timeout: float = 20.0
+
+
+@dataclass
+class MailLoopConfig:
+    # Mailschleifen (TANSS-Bestätigung <-> Autoresponder des Kunden): die
+    # nächste automatische Antwort wird vor TANSS aus dem Postfach genommen
+    # (mail_loop.py). Braucht [graph]; darum zunächst aus.
+    enabled: bool = False
+    # Ordner, den TANSS abholt (bekannter Name wie "inbox" oder Ordner-ID),
+    # und der Quarantäne-Ordner (wird angelegt, wenn er fehlt).
+    folder: str = "inbox"
+    quarantine_folder: str = "TANSS-Triage Quarantäne"
+    # Takt der Erkennung in der TANSS-Datenbank und - solange eine Wache
+    # läuft - des Postfach-Abrufs.
+    detect_interval_seconds: int = 15
+    poll_interval_seconds: int = 5
+    # Dauer einer Wache; jeder Fang verlängert sie um diese Zeit.
+    watch_minutes: int = 10
+    # Mails ohne Auto-Antwort-Header werden nur abgefangen, wenn Betreff
+    # und Text der Schleifenmail so gleichen (Zeitstempel ausgeblendet).
+    similarity_percent: int = 90
+    # Zeitfenster, in dem eine Message-ID in der Datenbank gesucht wird.
+    lookup_hours: int = 48
+    # Absender (Teilstring), für die nie eine Wache beginnt.
+    ignore_senders: list = field(default_factory=lambda: [
+        "mailer-daemon@", "postmaster@"])
+    # Schleifentickets ins Originalticket zusammenführen.
+    merge: bool = True
+
+
+@dataclass
 class MaskingConfig:
     # Passwörter und Zugangsdaten werden geschwärzt, bevor ein Text ans LLM
     # geht (masking.py). keep_words: Wörter, die nie geschwärzt werden -
@@ -207,6 +317,12 @@ class Config:
     departments: DepartmentConfig = field(default_factory=DepartmentConfig)
     outage: OutageConfig = field(default_factory=OutageConfig)
     duplicates: DuplicatesConfig = field(default_factory=DuplicatesConfig)
+    mail_triage: MailTriageConfig = field(default_factory=MailTriageConfig)
+    empty_voicemail: EmptyVoicemailConfig = field(
+        default_factory=EmptyVoicemailConfig)
+    system_mails: SystemMailsConfig = field(default_factory=SystemMailsConfig)
+    graph: GraphConfig = field(default_factory=GraphConfig)
+    mail_loop: MailLoopConfig = field(default_factory=MailLoopConfig)
     masking: MaskingConfig = field(default_factory=MaskingConfig)
     db: DbConfig = field(default_factory=DbConfig)
     storage: StorageConfig = field(default_factory=StorageConfig)
@@ -237,7 +353,28 @@ class Config:
         if self.polling.interval_seconds < 5:
             problems.append("[polling] interval_seconds muss mindestens 5 "
                             "sein, nicht %r." % self.polling.interval_seconds)
+        if self.mail_loop.enabled:
+            problems.extend(self.graph_problems())
+            if self.mail_loop.poll_interval_seconds < 2:
+                problems.append("[mail_loop] poll_interval_seconds muss "
+                                "mindestens 2 sein, nicht %r."
+                                % self.mail_loop.poll_interval_seconds)
         return problems
+
+    def graph_problems(self):
+        """Was für den Graph-Zugriff fehlt (leer = vollständig)."""
+        problems = []
+        for name in ("tenant_id", "client_id", "mailbox"):
+            if not getattr(self.graph, name):
+                problems.append("[graph] %s fehlt - nötig für die "
+                                "Mailschleifen-Wache." % name)
+        for name in ("private_key_file", "certificate_file"):
+            path = getattr(self.graph, name)
+            if not path or not os.path.isfile(path):
+                problems.append("[graph] %s nicht gefunden: %r"
+                                % (name, path))
+        return problems
+
 
 
 def _fill(instance, values):
@@ -277,6 +414,11 @@ def load_config(config_path=None, env_path=None):
     _fill(cfg.departments, raw.get("departments"))
     _fill(cfg.outage, raw.get("outage"))
     _fill(cfg.duplicates, raw.get("duplicates"))
+    _fill(cfg.mail_triage, raw.get("mail_triage"))
+    _fill(cfg.empty_voicemail, raw.get("empty_voicemail"))
+    _fill(cfg.system_mails, raw.get("system_mails"))
+    _fill(cfg.graph, raw.get("graph"))
+    _fill(cfg.mail_loop, raw.get("mail_loop"))
     _fill(cfg.masking, raw.get("masking"))
     _fill(cfg.db, raw.get("db"))
     _fill(cfg.storage, raw.get("storage"))
@@ -303,5 +445,15 @@ def load_config(config_path=None, env_path=None):
         cfg.state.db_path = os.path.join(BASE_DIR, cfg.state.db_path)
     if cfg.logging.file and not os.path.isabs(cfg.logging.file):
         cfg.logging.file = os.path.join(BASE_DIR, cfg.logging.file)
+    for name in ("private_key_file", "certificate_file"):
+        path = os.path.expanduser(getattr(cfg.graph, name) or "")
+        if path and not os.path.isabs(path):
+            path = os.path.join(BASE_DIR, path)
+        setattr(cfg.graph, name, path)
+    # Tenant und Client dürfen auch in der .env stehen (Vorrang).
+    cfg.graph.tenant_id = os.environ.get("GRAPH_TENANT_ID",
+                                         cfg.graph.tenant_id)
+    cfg.graph.client_id = os.environ.get("GRAPH_CLIENT_ID",
+                                         cfg.graph.client_id)
 
     return cfg

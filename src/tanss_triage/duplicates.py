@@ -21,7 +21,7 @@ Beschreibung: Erkennt potenzielle Ticket-Duplikate. Geprüft wird ein Ticket,
               generischen Starface-Betreff hat, bleibt die Prüfung offen.
               Jeder Treffer trägt eine Begründung - vom LLM oder, ohne
               LLM, die Regel, die gegriffen hat.
-Letzte Änderung: 2026-11-26
+Letzte Änderung: 2026-11-30
 """
 
 import logging
@@ -30,6 +30,7 @@ import time
 
 from .llm import LlmError
 from .masking import MASK, mask_secrets
+from .mime_text import strip_mime
 from .processor import ticket_url
 from .tanss_client import TanssApiError
 from .triage import EMPTY_TRANSCRIPT_SUBJECT, extract_json_object
@@ -268,7 +269,7 @@ def exact_title_matches(title, candidates):
             if normalize_title(candidate.get("title")) == wanted]
 
 
-def mentioned_ticket_matches(ticket, candidates):
+def mentioned_ticket_matches(ticket, candidates, extra_text=""):
     """Stufe 0: Kandidaten, deren Ticketnummer das neue Ticket selbst nennt.
 
     Antworten auf Ticket-Mails und Nachfragen tragen die Nummer im Betreff
@@ -276,9 +277,12 @@ def mentioned_ticket_matches(ticket, candidates):
     251579"). Gesucht wird jede für sich stehende Ziffernfolge, die genau
     die Nummer eines offenen Tickets desselben Kunden ist - Teile längerer
     Zahlen (Rufnummern, Seriennummern) zählen nicht. Reihenfolge wie in
-    der Kandidatenliste.
+    der Kandidatenliste. extra_text ist die Ursprungsmail: hat die
+    Mail-Triage Betreff und Beschreibung schon umgeschrieben, steht die
+    Nummer womöglich nur noch dort.
     """
-    text = "%s\n%s" % (ticket.get("title") or "", ticket.get("content") or "")
+    text = "%s\n%s\n%s" % (ticket.get("title") or "",
+                           ticket.get("content") or "", extra_text or "")
     mentioned = {int(number) for number in re.findall(
         r"(?<!\d)\d{%d,}(?!\d)" % MIN_TICKET_NUMBER_DIGITS, text)}
     return [candidate for candidate in candidates
@@ -327,13 +331,18 @@ def strip_html(text):
 
 
 def clean_mail_text(text):
-    """Mailtext ohne HTML und ohne zitierten Verlauf darunter.
+    """Mailtext ohne MIME-Reste, ohne HTML und ohne zitierten Verlauf
+    darunter.
+
+    MIME-Reste: Manche Systemmails tragen das ganze MIME-Gerüst samt
+    base64-Anhang im Text (mime_text.py) - ohne Bereinigung bestünden
+    Prompts und Textvergleich überwiegend aus base64.
 
     Antworten zitieren meist unsere eigene Mail; was darunter steht, sagt
     über das neue Anliegen nichts. Bleibt nach dem Schnitt fast nichts
     übrig, war es eine Weiterleitung - dann zählt der ganze Text.
     """
-    lines = strip_html(text).splitlines()
+    lines = strip_html(strip_mime(text)).splitlines()
     for index, line in enumerate(lines):
         if QUOTE_START.match(line.strip()):
             reply = "\n".join(lines[:index])
@@ -363,8 +372,11 @@ def group_messages(rows, tickets_by_id, own_senders=(), starface_senders=()):
     unsere Transkript-Kommentare (kind "voicemail", mit Datum). Liefert je
     Ticket {"mails": [...], "voicemails": [...]}; jede Nachricht hat
     text, date, sender und origin - True, wenn das Ticket aus ihr
-    entstand (Mail: steht als Beschreibung da; Sprachnachricht: kam
-    binnen Minuten nach der Anlage).
+    entstand (Mail: steht als Beschreibung da oder ist die erste Mail am
+    Ticket und kam zur Anlagezeit - die Mail-Triage ersetzt die
+    Beschreibung durch eine Zusammenfassung; Sprachnachricht: kam binnen
+    Minuten nach der Anlage). Mails tragen zusätzlich raw: Betreff und
+    ungekürzter Text, für die Suche nach genannten Ticketnummern.
 
     Weg fallen Mails von eigenen Adressen (Eingangsbestätigungen,
     interne Weiterleitungen) und von Starface - deren Inhalt steckt im
@@ -374,6 +386,7 @@ def group_messages(rows, tickets_by_id, own_senders=(), starface_senders=()):
     starface = [pattern.lower() for pattern in starface_senders or ()
                 if pattern]
     grouped = {}
+    with_mail = set()
     # Mails nach ID (Eingang beim Server; der Date-Header ist die Uhr des
     # Absenders), Transkripte nach Datum.
     for row in sorted(rows or [], key=lambda row: (
@@ -386,6 +399,9 @@ def group_messages(rows, tickets_by_id, own_senders=(), starface_senders=()):
             continue
         entry = grouped.setdefault(ticket_id, {"mails": [], "voicemails": []})
         if row.get("kind") == "mail":
+            # Die erste Mail am Ticket - gezählt vor allen Filtern.
+            is_first = ticket_id not in with_mail
+            with_mail.add(ticket_id)
             sender = (row.get("sender") or "").lower()
             if any(pattern in sender for pattern in own + starface):
                 continue
@@ -393,12 +409,19 @@ def group_messages(rows, tickets_by_id, own_senders=(), starface_senders=()):
             normalized = _normalized(text)
             if not normalized:
                 continue
-            origin = normalized[:ORIGIN_MATCH_CHARS] in _normalized(
+            date = row.get("date") or 0
+            created = ticket.get("created") or 0
+            origin = (normalized[:ORIGIN_MATCH_CHARS] in _normalized(
                 ticket.get("content"))
+                or bool(is_first and date and created and abs(
+                    created - date) < VOICEMAIL_ORIGIN_SECONDS))
             entry["mails"].append({"text": text,
-                                   "date": row.get("date") or 0,
+                                   "date": date,
                                    "sender": row.get("sender") or "",
-                                   "origin": origin})
+                                   "origin": origin,
+                                   "raw": "%s\n%s" % (
+                                       row.get("subject") or "",
+                                       row.get("text") or "")})
         else:
             text = clean_transcript_text(row.get("text"))
             if not text:
@@ -430,10 +453,11 @@ def compact_form(text):
     System", "EIO aus System", "Datum" und "Nachricht:" - im 250-Zeichen-
     Anriss blieb vom Anliegen sonst kaum etwas. Name, Telefon und E-Mail
     bleiben: sie zeigen, wer schreibt. Nur für die Anzeige - die Erkennung
-    der Ursprungsmail vergleicht den ungekürzten Text.
+    der Ursprungsmail vergleicht den ungekürzten Text. MIME-Reste
+    (base64-Anhänge, quoted-printable) fallen vorher weg.
     """
     lines = []
-    for line in (text or "").splitlines():
+    for line in strip_mime(text).splitlines():
         stripped = line.strip()
         if stripped.startswith(FORM_HEADER_PREFIXES) or stripped == "Nachricht:":
             continue
@@ -730,8 +754,11 @@ class DuplicateChecker:
 
     def __init__(self, cfg, client, llm, state, ticket_lookup,
                  candidates_lookup, services_lookup, messages_lookup=None,
-                 clock=time.time):
+                 clock=time.time, skip_lookup=None):
         self.cfg = cfg
+        # ticket_id -> Grund, das Ticket nicht zu prüfen, oder "" (z. B.
+        # Systemmails, die die Bündelung übernimmt)
+        self.skip_lookup = skip_lookup or (lambda ticket_id: "")
         self.client = client
         self.llm = llm
         self.state = state
@@ -795,6 +822,11 @@ class DuplicateChecker:
         und ein späterer Anstoß sie nachholen soll.
         """
         settings = self.cfg.duplicates
+        reason = self.skip_lookup(ticket_id)
+        if reason:
+            LOG.debug("Ticket %d: keine Duplikatprüfung - %s.", ticket_id,
+                      reason)
+            return reason
         ticket = self.ticket_lookup(ticket_id)
         if ticket is None:
             raise RuntimeError("TANSS-Datenbank nicht verfügbar.")
@@ -852,7 +884,11 @@ class DuplicateChecker:
         # (das stärkste Signal), dann die mit gleichem Betreff - davon nur
         # das älteste: bei einer Serie (Monitoring, wiederholte Mails) ist
         # das das Ticket, in das zusammengeführt wird.
-        mentioned = mentioned_ticket_matches(ticket, candidates)
+        origin_text = "\n".join(
+            mail.get("raw") or ""
+            for mail in (messages.get(ticket_id) or {}).get("mails") or []
+            if mail.get("origin"))
+        mentioned = mentioned_ticket_matches(ticket, candidates, origin_text)
         same_title = exact_title_matches(title, candidates)
         matches = [(candidate, REASON_MENTIONED % candidate.get("id"))
                    for candidate in mentioned]

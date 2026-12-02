@@ -7,7 +7,7 @@ Beschreibung: Prüft die Hilfsfunktionen des Prozessors (Audio-Filter,
               Starface-Erkennung, Anrufer-Extraktion, Überschreib-Schutz)
               und den Gesamtablauf mit gemocktem TANSS-Client, Whisper
               und LLM.
-Letzte Änderung: 2026-09-10
+Letzte Änderung: 2026-11-30
 """
 
 import logging
@@ -632,3 +632,200 @@ def test_existing_assignment_is_kept(tmp_path):
     assert update["linkTypeId"] == LINK_TYPE_COMPANY
     assert update["linkId"] == 94
     assert not any(note.startswith("Zuweisung") for note in notes)
+
+
+# -- Leere Sprachnachrichten schließen ---------------------------------------
+
+OPEN_TICKET = dict(STARFACE_TICKET, statusId=1, companyId=404)
+
+
+class _SupportClient(FakeClient):
+    """FakeClient, der Leistungen annimmt und einen Techniker hat."""
+
+    def __init__(self, *args, support_error=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.support_error = support_error
+        self.supports = []
+
+    def current_employee_id(self):
+        return 10468
+
+    def create_support(self, support):
+        if self.support_error:
+            raise self.support_error
+        self.supports.append(support)
+
+
+class _SilentTranscriber:
+    def __init__(self, duration=4.0, text=""):
+        self.duration = duration
+        self.text = text
+
+    def transcribe(self, path):
+        return Transcript(text=self.text, duration=self.duration,
+                          language="de")
+
+
+def _silent_processor(tmp_path, client, duration=4.0, text="", llm=None,
+                      dry_run=False):
+    cfg = _config(tmp_path)
+    cfg.dry_run = dry_run
+    processor = _processor(cfg, client, llm=llm)
+    processor.transcriber = _SilentTranscriber(duration, text)
+    return processor
+
+
+def test_short_empty_voicemail_is_closed_with_a_support(tmp_path):
+    client = _SupportClient(AUDIO_DOCUMENTS, STARFACE_HISTORY, OPEN_TICKET)
+    _silent_processor(tmp_path, client, llm=FakeLlm()).process_ticket(4711)
+
+    support, = client.supports
+    assert support["ticketId"] == 4711
+    assert support["typeId"] == 55 and support["duration"] == 0
+    assert support["accountingTypeId"] == 1 and support["internal"] is True
+    assert support["employeeId"] == 10468
+    assert support["companyId"] == 404 and support["linkId"] == 404
+    assert support["linkTypeId"] == LINK_TYPE_COMPANY
+    assert support["location"] == "OFFICE"
+    assert support["text"] == ("Sprachnachricht ohne Inhalt (4 s) - "
+                               "automatisch geschlossen.")
+    # erst Betreff/Beschreibung, dann der Status
+    assert [update["statusId"] for _, update in client.updates] == [1, 1000]
+    assert client.updates[-1][1]["title"] == "Sprachnachricht ohne Inhalt"
+
+
+def test_empty_voicemail_without_llm_is_closed_too(tmp_path):
+    client = _SupportClient(AUDIO_DOCUMENTS, STARFACE_HISTORY, OPEN_TICKET)
+    _silent_processor(tmp_path, client).process_ticket(4711)
+    assert len(client.supports) == 1
+    assert client.updates[-1][1]["statusId"] == 1000
+
+
+def test_long_empty_voicemail_stays_open(tmp_path):
+    client = _SupportClient(AUDIO_DOCUMENTS, STARFACE_HISTORY, OPEN_TICKET)
+    _silent_processor(tmp_path, client, duration=10.0,
+                      llm=FakeLlm()).process_ticket(4711)
+    assert client.supports == []
+    assert all(update["statusId"] == 1 for _, update in client.updates)
+
+
+def test_voicemail_with_content_stays_open(tmp_path):
+    client = _SupportClient(AUDIO_DOCUMENTS, STARFACE_HISTORY, OPEN_TICKET)
+    _silent_processor(tmp_path, client, duration=4.0, text="Hallo?",
+                      llm=FakeLlm()).process_ticket(4711)
+    assert client.supports == []
+
+
+def test_second_recording_with_content_keeps_the_ticket_open(tmp_path):
+    documents = AUDIO_DOCUMENTS + [{"id": 56, "fileName": "zweite.wav",
+                                    "mimeType": "audio/x-wav"}]
+    client = _SupportClient(documents, STARFACE_HISTORY, OPEN_TICKET)
+    processor = _silent_processor(tmp_path, client)
+    # die erste Aufnahme wurde schon früher verarbeitet
+    processor.state.mark_done("doc:55", 4711, "transkribiert")
+    processor.process_ticket(4711)
+    assert client.supports == []
+
+
+def test_manually_renamed_ticket_is_not_closed(tmp_path):
+    ticket = dict(OPEN_TICKET, title="Rückruf Praxis Muster")
+    client = _SupportClient(AUDIO_DOCUMENTS, STARFACE_HISTORY, ticket)
+    _silent_processor(tmp_path, client, llm=FakeLlm()).process_ticket(4711)
+    assert client.supports == []
+
+
+def test_ticket_in_progress_is_not_closed(tmp_path):
+    ticket = dict(OPEN_TICKET, statusId=3)
+    client = _SupportClient(AUDIO_DOCUMENTS, STARFACE_HISTORY, ticket)
+    _silent_processor(tmp_path, client, llm=FakeLlm()).process_ticket(4711)
+    assert client.supports == []
+
+
+def test_unassigned_empty_voicemail_goes_to_the_fallback_company(tmp_path):
+    ticket = dict(OPEN_TICKET, companyId=0)
+    client = _SupportClient(AUDIO_DOCUMENTS, STARFACE_HISTORY, ticket)
+    _silent_processor(tmp_path, client, llm=FakeLlm()).process_ticket(4711)
+    support, = client.supports
+    assert support["companyId"] == 100000
+    assert client.updates[-1][1]["companyId"] == 100000
+
+
+def test_failed_support_leaves_the_ticket_open(tmp_path):
+    error = TanssApiError("POST -> HTTP 400", status=400)
+    client = _SupportClient(AUDIO_DOCUMENTS, STARFACE_HISTORY, OPEN_TICKET,
+                            support_error=error)
+    _silent_processor(tmp_path, client, llm=FakeLlm()).process_ticket(4711)
+    assert all(update["statusId"] == 1 for _, update in client.updates)
+
+
+def test_failed_close_is_made_up_on_the_next_run(tmp_path):
+    error = TanssApiError("POST -> HTTP 400", status=400)
+    client = _SupportClient(AUDIO_DOCUMENTS, STARFACE_HISTORY, OPEN_TICKET,
+                            support_error=error)
+    processor = _silent_processor(tmp_path, client, llm=FakeLlm())
+    processor.process_ticket(4711)
+    assert processor.state.failed_tickets("emptyclose:") == [4711]
+    # Der Betreff steht jetzt auf dem eigenen, die Aufnahme ist erledigt.
+    client.ticket = dict(OPEN_TICKET, title="Sprachnachricht ohne Inhalt")
+    client.support_error = None
+    processor.process_ticket(4711)
+
+    support, = client.supports
+    assert support["text"].startswith("Sprachnachricht ohne Inhalt (4 s)")
+    assert client.updates[-1][1]["statusId"] == 1000
+    assert len(client.comments) == 1         # kein zweites Transkript
+    assert processor.state.is_done("emptyclose:4711")
+
+
+def test_zero_second_voicemail_is_closed_now_and_on_make_up(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    client = _SupportClient(AUDIO_DOCUMENTS, STARFACE_HISTORY, OPEN_TICKET)
+    _silent_processor(tmp_path / "a", client, duration=0.0,
+                      llm=FakeLlm()).process_ticket(4711)
+    support, = client.supports
+    assert support["text"].startswith("Sprachnachricht ohne Inhalt (0 s)")
+    assert client.updates[-1][1]["statusId"] == 1000
+
+    ticket = dict(OPEN_TICKET, title="Sprachnachricht ohne Inhalt")
+    client = _SupportClient(AUDIO_DOCUMENTS, STARFACE_HISTORY, ticket)
+    processor = _silent_processor(tmp_path / "b", client, duration=None)
+    processor.state.mark_done("doc:55", 4711, "transkribiert")
+    processor.process_ticket(4711)
+    assert len(client.supports) == 1
+    assert client.updates[-1][1]["statusId"] == 1000
+
+
+def test_make_up_skips_a_renamed_ticket(tmp_path):
+    ticket = dict(OPEN_TICKET, title="Rückruf Praxis Muster")
+    client = _SupportClient(AUDIO_DOCUMENTS, STARFACE_HISTORY, ticket)
+    processor = _silent_processor(tmp_path, client)
+    processor.state.mark_done("doc:55", 4711, "transkribiert")
+    processor.process_ticket(4711)
+    assert client.supports == [] and client.updates == []
+
+
+def test_make_up_never_books_a_second_support(tmp_path):
+    ticket = dict(OPEN_TICKET, title="Sprachnachricht ohne Inhalt")
+    client = _SupportClient(AUDIO_DOCUMENTS, STARFACE_HISTORY, ticket)
+    processor = _silent_processor(tmp_path, client)
+    processor.state.mark_done("doc:55", 4711, "transkribiert")
+    processor.state.mark_done("emptyclose:4711", 4711,
+                              "Leistung angelegt, Schließen gescheitert")
+    processor.process_ticket(4711)
+    assert client.supports == []
+
+
+def test_closing_can_be_switched_off(tmp_path):
+    client = _SupportClient(AUDIO_DOCUMENTS, STARFACE_HISTORY, OPEN_TICKET)
+    processor = _silent_processor(tmp_path, client, llm=FakeLlm())
+    processor.cfg.empty_voicemail.enabled = False
+    processor.process_ticket(4711)
+    assert client.supports == []
+
+
+def test_dry_run_closes_nothing(tmp_path):
+    client = _SupportClient(AUDIO_DOCUMENTS, STARFACE_HISTORY, OPEN_TICKET)
+    _silent_processor(tmp_path, client, llm=FakeLlm(),
+                      dry_run=True).process_ticket(4711)
+    assert client.supports == [] and client.updates == []

@@ -9,7 +9,9 @@ Beschreibung: Dünner Client für die TANSS-REST-API (https://api-doc.tanss.de).
               Authorization), er lebt 4 Stunden und verfällt zusätzlich nach
               ~2 Minuten Leerlauf. Der Client loggt sich darum bei 401/403
               einmal automatisch neu ein und wiederholt den Aufruf.
-Letzte Änderung: 2026-09-10
+              apply_ticket_update fängt eine Eigenheit von TANSS ab: ein
+              wirksames Update wird teils mit HTTP 400 quittiert.
+Letzte Änderung: 2026-11-30
 """
 
 import json
@@ -64,6 +66,9 @@ class TanssClient:
         self.timeout = timeout
         self._session = requests.Session()
         self._api_key = ""
+        # mitarbeiter.ID des API-Benutzers, steht nach dem ersten Login
+        # fest - Leistungen brauchen einen Techniker.
+        self.employee_id = None
         self._login_lock = threading.Lock()
 
     # -- Anmeldung
@@ -98,6 +103,7 @@ class TanssClient:
                              "TANSS_BASE_URL in der .env darauf setzen.", base)
                     self.base_url = base
                 self._api_key = api_key    # enthält bereits "Bearer "
+                self.employee_id = content.get("employeeId")
                 LOG.info("An TANSS angemeldet (employeeId %s).",
                          content.get("employeeId"))
                 return
@@ -111,7 +117,7 @@ class TanssClient:
         raise last_error
 
     def _request(self, method, path, *, json_body=None, params=None,
-                 _retry=True):
+                 data=None, files=None, _retry=True):
         """Ein API-Aufruf inklusive automatischem Re-Login bei 401/403.
 
         403 kann auch ein echter Rechtefehler sein - der einmalige zweite
@@ -125,12 +131,14 @@ class TanssClient:
         response = self._session.request(
             method, self.base_url + path,
             headers={"apiToken": self._api_key},
-            json=json_body, params=params, timeout=self.timeout)
+            json=json_body, params=params, data=data, files=files,
+            timeout=self.timeout)
         if response.status_code in (401, 403) and _retry:
             with self._login_lock:
                 self._login()
             return self._request(method, path, json_body=json_body,
-                                 params=params, _retry=False)
+                                 params=params, data=data, files=files,
+                                 _retry=False)
         if response.status_code >= 400:
             raise TanssApiError(
                 "%s %s -> HTTP %d: %s"
@@ -163,6 +171,31 @@ class TanssClient:
             "PUT", "/api/v1/tickets/%d" % ticket_id,
             json_body=body, params={"remitterCheck": "false"}))
 
+    def merge_tickets(self, source_id, destination_id):
+        """Führt source ins Ticket destination zusammen.
+
+        Kommentare, Leistungen, Mails und Anhänge wandern mit; das
+        Quellticket gibt es danach nicht mehr.
+        """
+        return self._content(self._request(
+            "PUT", "/api/v1/tickets/%d/merge/%d"
+            % (int(source_id), int(destination_id))))
+
+    # -- Leistungen
+
+    def current_employee_id(self):
+        """mitarbeiter.ID des API-Benutzers; meldet sich dafür notfalls an."""
+        if self.employee_id is None:
+            with self._login_lock:
+                if self.employee_id is None:
+                    self._login()
+        return self.employee_id
+
+    def create_support(self, support):
+        """Legt eine Leistung an (duration in Minuten, date als Unix-Zeit)."""
+        return self._content(self._request(
+            "POST", "/api/v1/supports", json_body=support))
+
     # -- Tags (linkTypeId 11 = Ticket, wie in tag_zuw)
 
     def get_ticket_tags(self, ticket_id):
@@ -190,6 +223,24 @@ class TanssClient:
     def get_documents(self, ticket_id):
         return self._content(self._request(
             "GET", "/api/v1/tickets/%d/documents" % ticket_id)) or []
+
+    def upload_document(self, ticket_id, file_name, data, *,
+                        content_type="application/octet-stream",
+                        description="", internal=True):
+        """Lädt eine Datei als Ticket-Dokument hoch (multipart, Feld
+        "files"). TANSS antwortet auch bei einem abgelehnten File mit 200 -
+        der Status je Datei steht in content.files[].status."""
+        payload = self._request(
+            "POST", "/api/v1/tickets/%d/upload" % int(ticket_id),
+            data={"descriptions": description,
+                  "internal": "true" if internal else "false"},
+            files=[("files", (file_name, data, content_type))])
+        results = (self._content(payload) or {}).get("files") or []
+        status = (results[0].get("status") if results else None) or "OK"
+        if status != "OK":
+            raise TanssApiError("Upload von %s an Ticket %d abgelehnt: %s"
+                                % (file_name, int(ticket_id), status))
+        return results
 
     def download_document(self, ticket_id, document_id, target_path):
         """Lädt ein Ticket-Dokument in eine Datei.
@@ -272,3 +323,52 @@ class TanssClient:
     def get_company_employees(self, company_id):
         return self._content(self._request(
             "GET", "/api/v1/companies/%d/employees" % company_id)) or []
+
+
+# Felder, an denen sich ablesen lässt, ob ein Update angekommen ist.
+_TEXT_FIELDS = ("title", "content")
+_VALUE_FIELDS = ("companyId", "remitterId", "linkTypeId", "linkId",
+                 "assignedToDepartmentId", "dueDate", "deadlineDate",
+                 "statusId")
+
+
+def update_took_effect(client, ticket_id, update):
+    """Stehen die geschriebenen Werte im Ticket? Nur die, die zählen."""
+    try:
+        fresh = client.get_ticket(ticket_id)
+    except Exception as error:
+        LOG.info("Ticket %d nach dem Fehler nicht erneut lesbar: %s",
+                 ticket_id, error)
+        return False
+
+    def normalized(value):
+        return " ".join(str(value or "").split())
+
+    for key in _TEXT_FIELDS:
+        if key in update and normalized(fresh.get(key)) != normalized(
+                update[key]):
+            return False
+    for key in _VALUE_FIELDS:
+        if key in update and fresh.get(key) != update[key]:
+            return False
+    return True
+
+
+def apply_ticket_update(client, ticket_id, update):
+    """Schreibt ein Ticket-Update; nach einem Fehler wird nachgelesen.
+
+    TANSS (Stand 2026-09) quittiert ein PUT, das den Betreff ändert, mit
+    HTTP 400 RUNTIME_EXCEPTION - gespeichert wird die Änderung trotzdem,
+    samt Historieneinträgen. Statt ein erledigtes Update als Fehler zu
+    melden, wird das Ticket deshalb noch einmal gelesen: stehen die
+    gewünschten Werte drin, gilt das Update als geglückt und die falsche
+    Fehlermeldung bleibt draußen (sie steht nur auf DEBUG). Sonst fliegt
+    der Fehler weiter.
+    """
+    try:
+        client.update_ticket(ticket_id, update)
+    except TanssApiError as error:
+        if not update_took_effect(client, ticket_id, update):
+            raise
+        LOG.debug("Ticket %d: TANSS quittierte das wirksame Update mit "
+                  "einem Fehler: %s", ticket_id, error)

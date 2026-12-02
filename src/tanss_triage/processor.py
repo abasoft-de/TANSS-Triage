@@ -15,7 +15,9 @@ Beschreibung: Verarbeitet ein einzelnes Ticket: Audio-Anhänge finden,
               Tickets nicht angefasst werden: der Betreff wird nur ersetzt,
               solange er noch generisch ist, die Beschreibung nur, solange
               die Starface-Boilerplate darin steht.
-Letzte Änderung: 2026-09-15
+              Leere Sprachnachrichten (aufgelegt, nur Piepton) unter einer
+              einstellbaren Länge werden mit einer Leistung geschlossen.
+Letzte Änderung: 2026-11-30
 """
 
 import logging
@@ -28,8 +30,8 @@ from dataclasses import dataclass
 
 from . import __version__
 from .assigner import Assignment, decide_assignment
-from .tanss_client import TanssApiError
-from .triage import run_triage, shorten_subject
+from .tanss_client import apply_ticket_update
+from .triage import EMPTY_TRANSCRIPT_SUBJECT, run_triage, shorten_subject
 
 LOG = logging.getLogger("tanss_triage.processor")
 
@@ -40,6 +42,15 @@ MARKER_PREFIX = "[TANSS-Triage"
 # ist die mitarbeiterID, immer einer der Ticketfirma).
 LINK_TYPE_COMPANY = 2
 LINK_TYPE_EMPLOYEE = 3
+
+# State-Schlüssel für das Schließen einer leeren Sprachnachricht; ein
+# Fehlversuch ("failed") lässt den Poller das Ticket später erneut
+# einreihen.
+CLOSE_KEY_PREFIX = "emptyclose:"
+
+
+def close_key(ticket_id):
+    return "%s%d" % (CLOSE_KEY_PREFIX, int(ticket_id))
 
 
 @dataclass
@@ -157,6 +168,16 @@ def extract_caller_info(mail):
     return number, box
 
 
+def recording_seconds(transcripts):
+    """Gesamtdauer der Aufnahmen, wie Whisper sie gemessen hat.
+
+    Bewusst nicht die Angabe aus der Starface-Mail ("Die Dauer der
+    Aufnahme beträgt 00:00:17", bei Stille nur "0"): Whisper misst die
+    Datei selbst.
+    """
+    return sum(transcript.duration or 0 for _, transcript in transcripts)
+
+
 def should_replace_title(title, pattern):
     """Betreff nur ersetzen, solange er noch generisch ist."""
     if not pattern:
@@ -264,6 +285,8 @@ class Processor:
             transcripts.append((source, transcript))
 
         if not transcripts:
+            if self._retry_close(ticket_id, sources, starface_mail):
+                return
             LOG.info("Ticket %d: nichts zu tun (alles schon verarbeitet "
                      "oder fehlgeschlagen).", ticket_id)
             return
@@ -330,6 +353,11 @@ class Processor:
         if (self._is_outage(triage_result, bool(starface_mail))
                 and self.cfg.outage.tag_id):
             self._tag_urgent(ticket_id)
+        if self._is_empty_voicemail(ticket, starface_mail, sources,
+                                    transcripts, triage_result,
+                                    combined_transcript):
+            self._close_empty_voicemail(ticket_id, ticket, update,
+                                        recording_seconds(transcripts))
 
         # Letzte Zeile zum Ticket: der Link, damit man aus dem Journal
         # heraus direkt hinspringen kann.
@@ -341,47 +369,146 @@ class Processor:
     # -- Teilschritte
 
     def _apply_update(self, ticket_id, update, notes):
-        """Schreibt das Ticket-Update; nach einem Fehler wird nachgelesen.
-
-        TANSS (Stand 2026-09) quittiert ein PUT, das den Betreff ändert,
-        mit HTTP 400 RUNTIME_EXCEPTION - gespeichert wird die Änderung
-        trotzdem, samt Historieneinträgen. Statt ein erledigtes Update als
-        Fehler zu melden, wird das Ticket deshalb noch einmal gelesen:
-        stehen die gewünschten Werte drin, gilt das Update als geglückt und
-        die falsche Fehlermeldung bleibt draußen (sie steht nur auf DEBUG,
-        damit sie bei Bedarf nachvollziehbar ist). Sonst fliegt der Fehler
-        weiter.
-        """
-        try:
-            self.client.update_ticket(ticket_id, update)
-        except TanssApiError as error:
-            if not self._update_took_effect(ticket_id, update):
-                raise
-            LOG.debug("Ticket %d: TANSS quittierte das wirksame Update mit "
-                      "einem Fehler: %s", ticket_id, error)
+        """Schreibt das Ticket-Update (tolerant gegen die falschen 400er
+        von TANSS, siehe tanss_client.apply_ticket_update)."""
+        apply_ticket_update(self.client, ticket_id, update)
         LOG.info("Ticket %d aktualisiert (%s).", ticket_id, ", ".join(notes))
 
-    def _update_took_effect(self, ticket_id, update):
-        """Stehen die geschriebenen Werte im Ticket? Nur die, die zählen."""
-        try:
-            fresh = self.client.get_ticket(ticket_id)
-        except Exception as error:
-            LOG.info("Ticket %d nach dem Fehler nicht erneut lesbar: %s",
-                     ticket_id, error)
+    def _is_empty_voicemail(self, ticket, starface_mail, sources, transcripts,
+                            triage_result, transcript_text):
+        """Aufgelegt oder nur Piepton - und kurz genug zum Schließen?
+
+        Geschlossen wird nur, wenn nichts dagegen spricht: jede Aufnahme
+        des Tickets war in diesem Lauf dabei und leer, der Betreff war
+        noch der generische von Starface (niemand hat das Ticket schon
+        angefasst) und der Status ist noch neu bzw. gesichtet.
+        """
+        settings = self.cfg.empty_voicemail
+        if not (settings.enabled and starface_mail):
             return False
-
-        def normalized(value):
-            return " ".join(str(value or "").split())
-
-        for key in ("title", "content"):
-            if key in update and normalized(fresh.get(key)) != normalized(
-                    update[key]):
+        if len(transcripts) != len(sources):
+            return False
+        if triage_result is not None:
+            if triage_result.betreff != EMPTY_TRANSCRIPT_SUBJECT:
                 return False
-        for key in ("companyId", "remitterId", "linkTypeId", "linkId",
-                    "assignedToDepartmentId", "dueDate", "deadlineDate"):
-            if key in update and fresh.get(key) != update[key]:
+        elif transcript_text:
+            return False
+        if not should_replace_title(ticket.get("title"),
+                                    self.cfg.starface.generic_title_pattern):
+            return False
+        if ticket.get("statusId") not in (settings.open_status_ids or []):
+            return False
+        return recording_seconds(transcripts) < settings.max_seconds
+
+    def _retry_close(self, ticket_id, sources, starface_mail):
+        """Holt das Schließen einer leeren Sprachnachricht nach.
+
+        Greift, wenn alle Aufnahmen schon transkribiert sind, das Schließen
+        damals aber scheiterte (oder ein Einzellauf es erneut anstößt).
+        Kennzeichen ist der eigene Betreff "Sprachnachricht ohne Inhalt":
+        den setzt nur dieses Programm, und nur, wenn die Aufnahme leer
+        war - trägt das Ticket ihn noch und ist es offen, hat niemand es
+        angefasst. Die Dauer kommt aus einer erneuten Transkription (bei
+        ein paar Sekunden Audio ein kurzer Lauf); Kommentare entstehen
+        dabei keine. Liefert True, wenn ein Schließen versucht wurde.
+        """
+        settings = self.cfg.empty_voicemail
+        if not (settings.enabled and starface_mail and sources):
+            return False
+        if self.state.is_done(close_key(ticket_id)):
+            # geschlossen - oder die Leistung steht schon und nur der
+            # Status scheiterte: keine zweite Leistung.
+            return False
+        if not all(self.state.is_done(source.key) for source in sources):
+            return False
+        ticket = self.client.get_ticket(ticket_id)
+        if (ticket.get("title") or "").strip() != EMPTY_TRANSCRIPT_SUBJECT:
+            return False
+        if ticket.get("statusId") not in (settings.open_status_ids or []):
+            return False
+        transcripts = []
+        for source in sources:
+            try:
+                transcripts.append(
+                    (source, self._transcribe_source(ticket_id, source)))
+            except Exception as error:
+                LOG.warning("Ticket %d: %s für das Schließen nicht lesbar - "
+                            "Ticket bleibt offen: %s", ticket_id,
+                            source.file_name, error)
                 return False
+        seconds = recording_seconds(transcripts)
+        if seconds >= settings.max_seconds:
+            return False
+        LOG.info("Ticket %d: leere Sprachnachricht noch offen - Schließen "
+                 "wird nachgeholt.", ticket_id)
+        self._close_empty_voicemail(ticket_id, ticket, None, seconds)
         return True
+
+    def _close_empty_voicemail(self, ticket_id, ticket, update, seconds):
+        """Legt die Leistung an und setzt das Ticket auf erledigt.
+
+        Erst die Leistung, dann der Status - TANSS schließt Tickets nur
+        mit Leistung. Scheitert einer der beiden Schritte, bleibt das
+        Ticket offen; der Fehlversuch steht im State, der Poller reiht das
+        Ticket später erneut ein (höchstens drei Versuche). Danach
+        schließen es die Kolleg*innen wie bisher.
+        """
+        settings = self.cfg.empty_voicemail
+        seconds = int(round(seconds or 0))
+        company_id = ((update or {}).get("companyId")
+                      or ticket.get("companyId")
+                      or settings.fallback_company_id)
+        try:
+            text = settings.text % seconds
+        except (TypeError, ValueError):
+            text = settings.text
+        support = {
+            "ticketId": ticket_id,
+            "date": int(time.time()),
+            "duration": int(settings.duration_minutes),
+            "typeId": int(settings.support_type_id),
+            "accountingTypeId": int(settings.accounting_type_id),
+            "internal": bool(settings.internal),
+            "text": text,
+            "location": "OFFICE",
+            "companyId": company_id,
+            "linkTypeId": LINK_TYPE_COMPANY,
+            "linkId": company_id,
+        }
+        if self.cfg.dry_run:
+            LOG.info("[dry-run] Ticket %d: leere Sprachnachricht (%d s) "
+                     "würde mit Leistung \"%s\" geschlossen.", ticket_id,
+                     seconds, text)
+            return
+        try:
+            support["employeeId"] = self.client.current_employee_id()
+            self.client.create_support(support)
+        except Exception as error:
+            retry = self.state.mark_failed(close_key(ticket_id), ticket_id,
+                                           str(error))
+            LOG.warning("Ticket %d: Leistung zum Schließen der leeren "
+                        "Sprachnachricht nicht anlegbar - Ticket bleibt "
+                        "offen%s: %s", ticket_id,
+                        "" if retry else " (endgültig aufgegeben)", error)
+            return
+        closing = dict(update or ticket)
+        closing["statusId"] = int(settings.done_status_id)
+        if not closing.get("companyId"):
+            closing["companyId"] = company_id
+        try:
+            apply_ticket_update(self.client, ticket_id, closing)
+        except Exception as error:
+            # Kein neuer Versuch: die Leistung steht schon, ein zweiter
+            # Lauf legte sie doppelt an.
+            self.state.mark_done(close_key(ticket_id), ticket_id,
+                                 "Leistung angelegt, Schließen gescheitert")
+            LOG.warning("Ticket %d: Leistung angelegt, aber das Schließen "
+                        "scheiterte - Ticket bleibt offen: %s", ticket_id,
+                        error)
+            return
+        self.state.mark_done(close_key(ticket_id), ticket_id, "geschlossen")
+        LOG.info("Ticket %d: leere Sprachnachricht (%d s) mit Leistung "
+                 "geschlossen.", ticket_id, seconds)
 
     def _collect_audio_sources(self, ticket_id, history):
         """Sammelt alle Audio-Dateien eines Tickets.

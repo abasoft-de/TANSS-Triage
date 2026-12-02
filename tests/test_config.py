@@ -4,11 +4,13 @@ Usage: pytest tests/test_config.py
 Autor: SO, (c) abasoft GmbH 2026-09-10
 Datei: test_config.py
 Beschreibung: Prüft Laden, Defaults und Validierung der Konfiguration.
-Letzte Änderung: 2026-09-10
+Letzte Änderung: 2026-11-30
 """
 
+import os
+
 from tanss_triage import _find_base_dir
-from tanss_triage.config import load_config
+from tanss_triage.config import Config, load_config
 
 
 def test_base_dir_prefers_explicit_home(tmp_path):
@@ -108,3 +110,60 @@ def test_unknown_toml_keys_are_ignored(tmp_path, monkeypatch):
     cfg = load_config(config_path=str(toml),
                       env_path=str(tmp_path / "x.env"))
     assert cfg.polling.interval_seconds == 30
+
+
+
+def test_new_sections_have_defaults(tmp_path):
+    cfg = load_config(config_path=str(tmp_path / "fehlt.toml"),
+                      env_path=str(tmp_path / "fehlt.env"))
+    assert cfg.mail_triage.enabled and cfg.mail_triage.content_limit == 6000
+    assert cfg.empty_voicemail.support_type_id == 55
+    assert cfg.empty_voicemail.duration_minutes == 0
+    assert cfg.empty_voicemail.accounting_type_id == 1
+    assert cfg.empty_voicemail.internal is True
+    assert cfg.empty_voicemail.max_seconds == 10
+    assert cfg.system_mails.similarity_percent == 90
+    assert "kunde@tele-x.abasoft-gmbh.de" in cfg.system_mails.exclude_senders
+    assert cfg.mail_loop.enabled is False
+    assert cfg.mail_loop.watch_minutes == 10
+    assert cfg.graph.mailbox == "tanss@abasoft.de"
+
+
+def test_new_sections_are_read_from_toml(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[mail_triage]\nenabled = false\n'
+        '[empty_voicemail]\nmax_seconds = 6\nduration_minutes = 5\n'
+        '[system_mails]\nsimilarity_percent = 85\nsenders = ["@x.example"]\n'
+        '[graph]\ntenant_id = "t-1"\nclient_id = "c-1"\n'
+        'private_key_file = "schluessel.pem"\n'
+        '[mail_loop]\nwatch_minutes = 5\nquarantine_folder = "Q"\n',
+        encoding="utf-8")
+    cfg = load_config(config_path=str(path),
+                      env_path=str(tmp_path / "fehlt.env"))
+    assert cfg.mail_triage.enabled is False
+    assert cfg.empty_voicemail.max_seconds == 6
+    assert cfg.empty_voicemail.duration_minutes == 5
+    assert cfg.system_mails.similarity_percent == 85
+    assert cfg.system_mails.senders == ["@x.example"]
+    assert cfg.graph.tenant_id == "t-1" and cfg.graph.client_id == "c-1"
+    # relative Schlüsselpfade hängen am Projektstamm
+    assert os.path.isabs(cfg.graph.private_key_file)
+    assert cfg.graph.private_key_file.endswith("schluessel.pem")
+    assert cfg.mail_loop.watch_minutes == 5
+    assert cfg.mail_loop.quarantine_folder == "Q"
+
+
+def test_mail_loop_needs_graph_settings(tmp_path):
+    cfg = Config()
+    cfg.tanss.username = cfg.tanss.password = "x"
+    cfg.llm.provider = "none"
+    assert cfg.check() == []
+    cfg.mail_loop.enabled = True
+    cfg.graph.private_key_file = str(tmp_path / "fehlt.pem")
+    cfg.graph.certificate_file = str(tmp_path / "fehlt-auch.pem")
+    problems = "\n".join(cfg.check())
+    assert "[graph] tenant_id fehlt" in problems
+    assert "[graph] client_id fehlt" in problems
+    assert "private_key_file nicht gefunden" in problems
+    assert "certificate_file nicht gefunden" in problems

@@ -15,7 +15,7 @@ Beschreibung: Baut aus dem Transkript einer Sprachnachricht per LLM einen
               Antwort ist striktes JSON - bei Claude per Schema erzwungen
               (TRIAGE_SCHEMA); was nicht parsebar ist, führt zu "kein Update"
               statt zu einem kaputten Ticket.
-Letzte Änderung: 2026-11-16
+Letzte Änderung: 2026-11-30
 """
 
 import json
@@ -52,6 +52,36 @@ DEFAULT_ABBREVIATIONS = [
     "FiBu", "GOÄ", "LANR", "ÜW (Überweisung)", "RR (Rückruf)",
 ]
 
+# Betreff-Regeln, die für jede Quelle gelten - Sprachnachricht wie E-Mail
+# (mail_triage.py). Die quellenspezifischen Regeln (Rückruf, leere
+# Nachricht) hängt der jeweilige Prompt an.
+SUBJECT_RULES = """\
+- Telegrammstil ohne Einleitung, Ziel 30 bis 90 Zeichen, nie mehr als 100.
+  Gegenstand plus Problem oder Infinitiv: "KIM und ePA gehen nicht",
+  "Nadeldrucker druckt nicht", "Ziffer 86901 freischalten".
+- Kein Satzpunkt, keine Floskeln ("Sprachnachricht von", "Anruf wegen"),
+  keine Praxis- oder Firmennamen - die Firma hängt am Ticket.
+- Nutze die Hausabkürzungen, auch wenn %(quelle)s sie %(ausgeschrieben)s:
+  %(kuerzel)s.
+  Fachbegriffe, die du nicht sicher zuordnest, lässt du so stehen, wie sie
+  %(fallen)s.
+- Höchstens drei Anliegen, verbunden mit " + ". Einen Zusatzhinweis hängst
+  du mit " -> " an."""
+
+# Wie Personen in der Beschreibung heißen (Vorgabe 2026-11-30): beim Namen,
+# nicht "der Anrufer"; ohne Namen grammatisch passend zum Geschlecht.
+PERSON_RULES = """\
+Personen in der Beschreibung:
+- Nenne die Person beim Namen, so wie sie sich nennt oder im Text steht:
+  "Fr. Müller meldet ...", "Dr. Muster bittet ...", "Steffi fragt ..." -
+  nicht "Der %(person)s meldet ...".
+- Nur wenn kein Name fällt, schreibst du "%(person)s" oder "%(personin)s" -
+  passend zum erkennbaren Geschlecht und richtig gebeugt ("Die
+  %(personin)s bittet ...", "Rückruf an den %(person)s"). Ist das
+  Geschlecht nicht erkennbar, bleibt es bei "%(person)s".
+- Dasselbe gilt für die Zeile nach dem Anliegen: "%(personin)s: Frau
+  Müller" statt "%(person)s: Frau Müller"."""
+
 SYSTEM_PROMPT_TEMPLATE = """\
 Du bereitest Voicemail-Tickets in einem IT-Ticketsystem (TANSS) auf. Die
 Anrufer sind Kunden eines IT-Systemhauses für Arztpraxen (Software EVA).
@@ -71,17 +101,7 @@ danach, mit genau diesen Feldern:
 
 Betreff-Regeln - so benennt die Hotline ihre Tickets:
 
-- Telegrammstil ohne Einleitung, Ziel 30 bis 90 Zeichen, nie mehr als 100.
-  Gegenstand plus Problem oder Infinitiv: "KIM und ePA gehen nicht",
-  "Nadeldrucker druckt nicht", "Ziffer 86901 freischalten".
-- Kein Satzpunkt, keine Floskeln ("Sprachnachricht von", "Anruf wegen"),
-  keine Praxis- oder Firmennamen - die Firma hängt am Ticket.
-- Nutze die Hausabkürzungen, auch wenn das Transkript sie ausspricht:
-  %(kuerzel)s.
-  Fachbegriffe, die du nicht sicher zuordnest, lässt du so stehen, wie sie
-  im Transkript fallen.
-- Höchstens drei Anliegen, verbunden mit " + ". Einen Zusatzhinweis hängst
-  du mit " -> " an.
+%(regeln)s
 - Bittet der Anrufer um Rückruf, endet der Betreff mit "RR" - samt der
   Nummer und dem Zeitfenster, die er nennt:
   "... -> RR 07141 141210 ab 14 Uhr". Die übermittelte Anrufernummer aus
@@ -94,6 +114,8 @@ Betreff-Regeln - so benennt die Hotline ihre Tickets:
   Rückrufbitte ("Rückruf erbeten -> RR ..."), keine leere Nachricht.
 - Wurde nichts gesagt oder ist nichts verständlich, lautet der Betreff
   genau "%(leer)s".
+
+%(personen)s
 
 Wenn eine Liste möglicher Ansprechpartner mitgegeben wird und du den Anrufer
 darin sicher wiedererkennst (Name im Transkript passt eindeutig), setze
@@ -143,8 +165,8 @@ class TriageResult:
     praxisausfall: bool = False
 
 
-def build_system_prompt(extra_abbreviations=None):
-    """Setzt den Systemprompt samt Abkürzungsliste zusammen.
+def abbreviation_list(extra_abbreviations=None):
+    """Die Hausabkürzungen als Text.
 
     Zusätzliche Kürzel aus der config.toml werden angehängt, nicht ersetzt -
     wer ein neues Kürzel braucht, schreibt eine Zeile und nicht die ganze
@@ -155,7 +177,17 @@ def build_system_prompt(extra_abbreviations=None):
         item = str(item).strip()
         if item and item not in kuerzel:
             kuerzel.append(item)
-    return SYSTEM_PROMPT_TEMPLATE % {"kuerzel": ", ".join(kuerzel),
+    return ", ".join(kuerzel)
+
+
+def build_system_prompt(extra_abbreviations=None):
+    """Setzt den Systemprompt für Sprachnachrichten zusammen."""
+    rules = SUBJECT_RULES % {
+        "quelle": "das Transkript", "ausgeschrieben": "ausspricht",
+        "fallen": "im Transkript fallen",
+        "kuerzel": abbreviation_list(extra_abbreviations)}
+    persons = PERSON_RULES % {"person": "Anrufer", "personin": "Anruferin"}
+    return SYSTEM_PROMPT_TEMPLATE % {"regeln": rules, "personen": persons,
                                      "leer": EMPTY_TRANSCRIPT_SUBJECT}
 
 

@@ -119,6 +119,120 @@ services_tail = 3
 # Starface-Mails fallen über [starface] sender_patterns ohnehin weg.
 own_senders = ["@abasoft.de"]
 
+[mail_triage]
+# Tickets, die aus einer eingegangenen Mail entstehen, bekommen Betreff und
+# Beschreibung im Hotline-Stil - wie Starface-Tickets über das Transkript
+# (braucht ein LLM, sonst ruht die Funktion). Ersetzt wird nur, was noch von
+# der Mail stammt: der Betreff, solange er dem Mail-Betreff entspricht, die
+# Beschreibung, solange sie der Mailtext ist. Die Originalmail bleibt am
+# Ticket. Unangetastet bleiben Starface-Mails, automatische Antworten
+# (Abwesenheit, Bounces) und was das LLM als sonstige Automatik einstuft
+# (Newsletter, fremde Eingangsbestätigungen).
+# Im Text steckende Anhänge (base64, z. B. SystemReport.xml) werden
+# entpackt und als interne Dokumente angehängt, mit dem
+# Verarbeitungszeitpunkt im Namen (SystemReport_2026-12-02_09-49-36.xml).
+enabled = true
+# So viele Zeichen des bereinigten Mailtexts gehen ans LLM.
+content_limit = 6000
+# Absender (Teilstring), deren Mails nie umgeschrieben werden.
+exclude_senders = ["mailer-daemon@", "postmaster@"]
+# Systemmeldungen (Systemabsender aus [system_mails], Auto-Submitted-
+# Header oder laut LLM): nur die Beschreibung wird aufbereitet, der Betreff
+# bleibt der der Meldung. false = Systemmeldungen ganz in Ruhe lassen.
+system_mails = true
+# Firmen, deren Mail-Tickets unangetastet bleiben (100000 = ABASTU).
+exclude_company_ids = [100000]
+
+[empty_voicemail]
+# Leere Sprachnachrichten (aufgelegt, nur Piepton), die kürzer als
+# max_seconds sind, werden mit einer Leistung geschlossen. Voraussetzung:
+# jede Aufnahme des Tickets ist leer, der Betreff war noch der generische
+# von Starface und der Status steht noch in open_status_ids.
+enabled = true
+max_seconds = 10
+# leistungen_typ.ID (55 = "01 EVA Anwenderfragen") und Dauer in Minuten.
+support_type_id = 55
+duration_minutes = 0
+# abrechnungstyp.ID - TANSS verlangt ihn (1 = "Arbeitszeit (Mo-Fr
+# 8.00-20.00)", so buchen es die Kolleg*innen von Hand).
+accounting_type_id = 1
+# Leistung als intern kennzeichnen.
+internal = true
+# Text der Leistung; %d wird durch die Audiodauer in Sekunden ersetzt.
+text = "Sprachnachricht ohne Inhalt (%d s) - automatisch geschlossen."
+# bug_status.ID zum Schließen und die Status, aus denen geschlossen wird
+# (1 = neu, 2 = gesichtet).
+done_status_id = 1000
+open_status_ids = [1, 2]
+# Firma für Ticket und Leistung, wenn der Anrufer nicht zuzuordnen war.
+fallback_company_id = 100000
+
+[system_mails]
+# Gleichartige Systemmails (Monitoring, Backup, Gerätemeldungen) werden ins
+# schon offene Ticket derselben Art zusammengeführt - ohne LLM. Gleichartig:
+# derselbe Absender bei derselben Firma, Betreff und Text zu mindestens
+# similarity_percent gleich (Zeitstempel, Zähler und Messwerte ausgeblendet,
+# Seriennummern und Gerätenamen nicht).
+enabled = true
+similarity_percent = 90
+# Ist der Betreff derselbe, genügt für den Text diese Schwelle
+# (Statusreports mit wechselnden Einzelheiten). 0 = keine Lockerung.
+same_subject_percent = 75
+# Nur offene Tickets, die höchstens so alt sind, zählen als Ziel.
+max_age_days = 30
+# Absender (Teilstring) von Systemmails; exclude_senders nimmt davon wieder
+# aus (Supportformular, Starface). Dazu zählen Mails mit
+# "Auto-Submitted: auto-generated" und was die Mail-Triage als maschinell
+# erzeugt einstuft.
+senders = ["@tele-x.abasoft-gmbh.de", "noreply", "no-reply",
+           "quarantine@messaging.microsoft.com"]
+exclude_senders = ["kunde@tele-x.abasoft-gmbh.de",
+                   "starface@tele-x.abasoft-gmbh.de"]
+
+[graph]
+# Microsoft Graph für die Mailschleifen-Wache: Anmeldung als Anwendung mit
+# Zertifikat (kein Client-Secret). Die App-Registrierung braucht das
+# Anwendungsrecht Mail.ReadWrite und sollte in Exchange Online auf dieses
+# eine Postfach beschränkt sein (README, "Graph-Zugang einrichten").
+# tenant_id und client_id dürfen stattdessen als GRAPH_TENANT_ID und
+# GRAPH_CLIENT_ID in der .env stehen.
+tenant_id = ""
+client_id = ""
+# PEM-Dateien, relativ zum Projektstamm. Der private Schlüssel gehört nur
+# dem Dienstkonto (chmod 600) und nie ins Repository.
+private_key_file = "graph-key.pem"
+certificate_file = "graph-cert.pem"
+mailbox = "tanss@abasoft.de"
+
+[mail_loop]
+# Mailschleifen (TANSS-Bestätigung <-> Autoresponder des Kunden): die
+# nächste Schleifenmail wird vor TANSS aus dem Postfach genommen und in
+# einen Quarantäne-Ordner verschoben, die schon entstandenen Tickets
+# werden ins Originalticket zusammengeführt. Erst nach der
+# Graph-Einrichtung einschalten.
+enabled = false
+# Ordner, den TANSS abholt (bekannter Name wie "inbox" oder Ordner-ID), und
+# der Quarantäne-Ordner (wird angelegt, wenn er fehlt).
+folder = "inbox"
+quarantine_folder = "TANSS-Triage Quarantäne"
+# Takt der Erkennung in der TANSS-Datenbank und - solange eine Wache
+# läuft - des Postfach-Abrufs, in Sekunden.
+detect_interval_seconds = 15
+poll_interval_seconds = 5
+# Dauer einer Wache; jeder Fang verlängert sie um diese Zeit.
+watch_minutes = 10
+# Abgefangen werden nur automatische Antworten: Mails mit
+# Auto-Antwort-Header - oder, ohne Header, wenn Betreff und Text der
+# Schleifenmail so gleichen (Zeitstempel ausgeblendet).
+similarity_percent = 90
+# Zeitfenster, in dem eine Message-ID in der Datenbank gesucht wird.
+lookup_hours = 48
+# Absender (Teilstring), für die nie eine Wache beginnt. Starface,
+# Systemabsender und die eigenen Adressen sind ohnehin ausgenommen.
+ignore_senders = ["mailer-daemon@", "postmaster@"]
+# Schleifentickets ins Originalticket zusammenführen.
+merge = true
+
 [masking]
 # Passwörter und Zugangsdaten werden geschwärzt ("[geschwärzt]"), bevor ein
 # Text an das LLM geht - Transkripte für Betreff/Beschreibung ebenso wie

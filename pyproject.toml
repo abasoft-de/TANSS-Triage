@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tanss-triage"
-version = "0.10.0"
-description = "Transkribiert Sprachnachrichten aus TANSS-Tickets (lokales Whisper), bereitet Starface-Tickets per LLM auf und markiert potenzielle Ticket-Duplikate"
+version = "0.11.0"
+description = "Transkribiert Sprachnachrichten aus TANSS-Tickets (lokales Whisper), bereitet Starface- und Mail-Tickets per LLM auf, markiert potenzielle Duplikate, bündelt Systemmails und stoppt Mailschleifen"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "abasoft GmbH" }]
@@ -15,6 +15,7 @@ dependencies = [
     "anthropic>=1.4,<2",
     "faster-whisper>=1.1",
     "pymysql>=1.1",
+    "msal>=1.28",
     "tomli>=2.0; python_version < '3.11'",
 ]
 
