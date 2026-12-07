@@ -16,8 +16,9 @@ Beschreibung: Read-only-Blicke in die TANSS-MariaDB (Zugangsdaten aus
               Für Mail-Tickets: die Ursprungsmail eines Tickets samt
               Headern (mails_headers), neue Mail-Tickets als Trigger, die
               offenen Tickets eines Systemabsenders und die Suche nach
-              Message-IDs (zeitlich eingegrenzt über mails_receivers.sent).
-Letzte Änderung: 2026-11-30
+              Message-IDs (zeitlich eingegrenzt über mails_receivers.sent)
+              bzw. nach der letzten Mail an einen Kunden.
+Letzte Änderung: 2026-12-03
 """
 
 import email.utils
@@ -358,6 +359,31 @@ def phone_number_roles(db_cfg, number, company_id):
     return is_company_number, [row["ID"] for row in rows]
 
 
+def companies_by_kubez(db_cfg, kubez):
+    """Firmen mit genau diesem KUBEZ (firmen.displayID; der Vergleich
+    ignoriert Groß-/Kleinschreibung): Liste von Dicts (ID, sperre), leer
+    ohne Treffer, None ohne DB."""
+    kubez = (kubez or "").strip()
+    if not kubez:
+        return []
+    return _query(db_cfg,
+                  "SELECT ID, sperre FROM firmen WHERE displayID = %s",
+                  (kubez,))
+
+
+def company_contacts(db_cfg, company_id):
+    """Die aktiven Ansprechpartner einer Firma: Liste von Dicts (id,
+    vorname, nachname, funktion, email), leer ohne Firma, None ohne DB."""
+    if not company_id:
+        return []
+    return _query(db_cfg, """
+        SELECT m.ID AS id, m.vorname, m.nachname, m.funktion, m.email
+        FROM mitarbeiter_firmen mf
+        JOIN mitarbeiter m ON m.ID = mf.mitarbeiterID
+        WHERE mf.firmenID = %s AND m.aktiv = 'Y'
+        ORDER BY m.nachname, m.vorname""", (int(company_id),))
+
+
 def fetch_assignment_labels(db_cfg, company_id=None, employee_id=None):
     """Anzeige-Beschriftungen für die Zuordnungszeile des Kommentars.
 
@@ -566,6 +592,37 @@ def previous_ticket_of_sender(db_cfg, sender, before_id, since):
           AND COALESCE(geloescht, 0) = 0
         ORDER BY ID DESC LIMIT 1
         """, (int(before_id), int(since), sender))
+    if rows is None:
+        return None
+    return rows[0]["ticket_id"] if rows else 0
+
+
+def outbound_ticket(db_cfg, recipients, before, since):
+    """Ticket der letzten Mail, die TANSS zwischen since und before an
+    einen dieser Empfänger geschickt hat; 0 ohne Treffer.
+
+    Für die Mailschleife: Schreibt eine Kollegin dem Kunden aus einem
+    Ticket, antwortet sein Autoresponder darauf - ohne Ticketnummer im
+    Betreff, also als neues Ticket. Die Message-ID der ausgehenden Mail
+    steht nicht in der Datenbank (das In-Reply-To führt ins Leere), wohl
+    aber Empfänger und Versandzeit. Mehrere Empfänger, weil die Antwort
+    auch von einer weitergeleiteten Adresse kommen kann. Eingangs-
+    bestätigungen legt TANSS nicht ab; was hier gefunden wird, hat ein
+    Mensch geschrieben.
+    """
+    recipients = sorted({(value or "").strip().lower()
+                         for value in recipients or [] if value})
+    if not recipients:
+        return 0
+    marks = ", ".join(["%s"] * len(recipients))
+    rows = _query(db_cfg, """
+        SELECT bm.bugID AS ticket_id
+        FROM mails_receivers r
+        JOIN mails m ON m.ID = r.mailID AND m.inbound = 'N'
+        JOIN bug_mails bm ON bm.mailID = r.mailID
+        WHERE r.sent >= %%s AND r.sent <= %%s AND LOWER(r.email) IN (%s)
+        ORDER BY r.sent DESC, r.mailID DESC LIMIT 1
+        """ % marks, (int(since), int(before), *recipients))
     if rows is None:
         return None
     return rows[0]["ticket_id"] if rows else 0

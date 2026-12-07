@@ -8,7 +8,7 @@ Beschreibung: Konfiguration von TANSS-Triage. Secrets kommen aus der .env
               werden relativ zum Projektstamm gesucht, damit ein systemd-Dienst
               und ein manueller Aufruf dieselben Werte sehen. check() liefert
               Klartextfehler statt Ausnahmen beim Laden.
-Letzte Änderung: 2026-11-30
+Letzte Änderung: 2026-12-04
 """
 
 import os
@@ -157,6 +157,24 @@ class MailTriageConfig:
     system_mails: bool = True
     # Firmen, deren Mail-Tickets unangetastet bleiben (100000 = ABASTU).
     exclude_company_ids: list = field(default_factory=lambda: [100000])
+    # Das LLM wählt die schreibende Person aus den Ansprechpartnern der
+    # Firma: Melder (falls leer) und Zuweisung (falls leer oder nur die
+    # Firma). Bei Formular-Mails nur, wenn das Namensfeld keinen
+    # Ansprechpartner eindeutig traf ([mail_assignment]).
+    assign_person: bool = True
+
+
+@dataclass
+class MailAssignmentConfig:
+    # Mail-Tickets aus dem EVA-Formular, ohne LLM (mail_assignment.py):
+    # Firma per KUBEZ ("Kubez aus System: GOLREU" -> firmen.displayID,
+    # solange das Ticket keiner Firma gehört) und Person per Namensfeld
+    # ("Name: Dr. Rozak" -> Ansprechpartner der Firma).
+    enabled: bool = True
+    # Feldnamen, in dieser Reihenfolge gesucht. Das KUBEZ-Feld kennzeichnet
+    # zugleich die Formular-Mail.
+    kubez_labels: list = field(default_factory=lambda: ["Kubez aus System"])
+    name_labels: list = field(default_factory=lambda: ["Name"])
 
 
 @dataclass
@@ -183,6 +201,10 @@ class EmptyVoicemailConfig:
     # Firma für Ticket und Leistung, wenn der Anrufer nicht zuzuordnen war
     # (100000 = ABASTU, so buchen es die Kolleg*innen von Hand).
     fallback_company_id: int = 100000
+    # Das geschlossene Ticket dem Benutzer des Programms (dem API-Konto)
+    # zuweisen, solange es niemandem zugewiesen ist - sonst taucht es bei
+    # keinem Mitarbeiter auf.
+    assign_to_self: bool = True
 
 
 @dataclass
@@ -223,10 +245,13 @@ class GraphConfig:
 
 @dataclass
 class MailLoopConfig:
-    # Mailschleifen (TANSS-Bestätigung <-> Autoresponder des Kunden): die
-    # nächste automatische Antwort wird vor TANSS aus dem Postfach genommen
-    # (mail_loop.py). Braucht [graph]; darum zunächst aus.
-    enabled: bool = False
+    # Mailschleifen (TANSS-Bestätigung <-> Autoresponder des Kunden,
+    # mail_loop.py): erkennen und die Schleifentickets ins Originalticket
+    # zusammenführen - das geht allein über die TANSS-Datenbank.
+    enabled: bool = True
+    # Zusätzlich die nächste automatische Antwort vor TANSS aus dem
+    # Postfach nehmen, damit die Schleife endet. Braucht [graph].
+    intercept: bool = False
     # Ordner, den TANSS abholt (bekannter Name wie "inbox" oder Ordner-ID),
     # und der Quarantäne-Ordner (wird angelegt, wenn er fehlt).
     folder: str = "inbox"
@@ -318,6 +343,8 @@ class Config:
     outage: OutageConfig = field(default_factory=OutageConfig)
     duplicates: DuplicatesConfig = field(default_factory=DuplicatesConfig)
     mail_triage: MailTriageConfig = field(default_factory=MailTriageConfig)
+    mail_assignment: MailAssignmentConfig = field(
+        default_factory=MailAssignmentConfig)
     empty_voicemail: EmptyVoicemailConfig = field(
         default_factory=EmptyVoicemailConfig)
     system_mails: SystemMailsConfig = field(default_factory=SystemMailsConfig)
@@ -353,7 +380,7 @@ class Config:
         if self.polling.interval_seconds < 5:
             problems.append("[polling] interval_seconds muss mindestens 5 "
                             "sein, nicht %r." % self.polling.interval_seconds)
-        if self.mail_loop.enabled:
+        if self.mail_loop.enabled and self.mail_loop.intercept:
             problems.extend(self.graph_problems())
             if self.mail_loop.poll_interval_seconds < 2:
                 problems.append("[mail_loop] poll_interval_seconds muss "
@@ -415,6 +442,7 @@ def load_config(config_path=None, env_path=None):
     _fill(cfg.outage, raw.get("outage"))
     _fill(cfg.duplicates, raw.get("duplicates"))
     _fill(cfg.mail_triage, raw.get("mail_triage"))
+    _fill(cfg.mail_assignment, raw.get("mail_assignment"))
     _fill(cfg.empty_voicemail, raw.get("empty_voicemail"))
     _fill(cfg.system_mails, raw.get("system_mails"))
     _fill(cfg.graph, raw.get("graph"))

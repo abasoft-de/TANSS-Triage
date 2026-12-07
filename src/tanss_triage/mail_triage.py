@@ -19,7 +19,10 @@ Beschreibung: Gibt Tickets, die aus einer eingegangenen E-Mail entstanden
               Starface (läuft über das Transkript), automatische Antworten
               und sonstige Automatik (Newsletter, fremde
               Eingangsbestätigungen). Die Originalmail bleibt am Ticket.
-Letzte Änderung: 2026-12-02
+              Gehört das Ticket einer Firma und ist noch keine Person
+              zugewiesen, wählt das LLM die schreibende Person aus den
+              Ansprechpartnern der Firma (Melder und Zuweisung).
+Letzte Änderung: 2026-12-04
 """
 
 import logging
@@ -27,6 +30,8 @@ import os
 import time
 from dataclasses import dataclass
 
+from .contacts import (assign_person, contact_label, contact_name,
+                       may_assign_person)
 from .duplicates import clean_mail_text, clip_text, compact_form
 from .masking import mask_secrets
 from .mime_text import extract_attachments
@@ -65,7 +70,9 @@ danach, mit genau diesen Feldern:
 {
   "art": "mensch", "systemmeldung" oder "automatik" (Regel unten),
   "betreff": "Ticketbetreff nach den Betreff-Regeln unten",
-  "beschreibung": "Beschreibung nach den Regeln unten"
+  "beschreibung": "Beschreibung nach den Regeln unten",
+  "melder_id": id der schreibenden Person aus der Ansprechpartnerliste
+               oder null (Regel unten)
 }
 
 Betreff-Regeln - so benennt die Hotline ihre Tickets:
@@ -97,6 +104,18 @@ Beschreibung:
   "Bezug: Ticket #257317" (mehrere durch Komma getrennt).
 
 %(personen)s
+
+Ansprechpartner ("melder_id"):
+- Steht vor dem Text eine Liste "Mögliche Ansprechpartner", setze
+  "melder_id" auf die id der Person, die die Mail geschrieben oder das
+  Formular abgeschickt hat - erkennbar am Namen (Formularfeld "Name:",
+  Grußformel, Signatur) oder an ihrer eigenen E-Mail-Adresse.
+- Eine gemeinsame Adresse der Praxis (info@, praxis@, kontakt@) zeigt
+  nicht, wer schreibt, auch wenn sie bei einer Person eingetragen ist -
+  dann zählt der Name.
+- Passen mehrere oder keiner sicher, ist "melder_id" null. Eine falsche
+  Zuordnung ist schlimmer als keine. Ohne Liste, bei Systemmeldungen und
+  Automatik immer null.
 
 Art der Mail:
 - "mensch": ein Mensch hat die Mail geschrieben oder über ein Formular
@@ -140,8 +159,9 @@ MAIL_SCHEMA = {
                 "enum": [ART_HUMAN, ART_SYSTEM, ART_AUTOMATIC]},
         "betreff": {"type": "string"},
         "beschreibung": {"type": "string"},
+        "melder_id": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
     },
-    "required": ["art", "betreff", "beschreibung"],
+    "required": ["art", "betreff", "beschreibung", "melder_id"],
     "additionalProperties": False,
 }
 
@@ -155,6 +175,7 @@ class MailTriageResult:
     art: str
     betreff: str
     beschreibung: str
+    melder_id: int | None = None
 
     @property
     def automatisch(self):
@@ -185,22 +206,28 @@ def mail_text_for_prompt(text, limit):
 
 
 def build_mail_user_prompt(sender, subject, text, limit=6000,
-                           system_sender=False):
-    """Baut die Nutzer-Nachricht für das LLM zusammen."""
+                           system_sender=False, contacts=None):
+    """Baut die Nutzer-Nachricht für das LLM zusammen; contacts sind die
+    Ansprechpartner der Firma, unter denen das LLM die Person sucht."""
     lines = ["Absender: %s" % (sender or "(unbekannt)"),
              "Betreff der Mail: %s" % " ".join((subject or "").split())]
     if system_sender:
         lines.append(SYSTEM_SENDER_HINT)
+    if contacts:
+        lines += ["", "Mögliche Ansprechpartner (id: Name, E-Mail):"]
+        lines += ["  %s: %s" % (contact.get("id"), contact_label(contact))
+                  for contact in contacts]
     lines += ["", "Text der Mail:",
               mail_text_for_prompt(text, limit) or "(leer)"]
     return "\n".join(lines)
 
 
-def parse_mail_triage(text, system_sender=False):
+def parse_mail_triage(text, system_sender=False, contact_ids=None):
     """Prüft die LLM-Antwort; None, wenn nichts Brauchbares dabei ist.
 
     Bei einem bekannten Systemabsender gilt "mensch" als Systemmeldung -
-    der Betreff wird dort nie umgeschrieben.
+    der Betreff wird dort nie umgeschrieben. Eine melder_id zählt nur bei
+    "mensch" und nur, wenn sie in contact_ids steht.
     """
     data = extract_json_object(text)
     if data is None:
@@ -220,15 +247,22 @@ def parse_mail_triage(text, system_sender=False):
     betreff = str(data.get("betreff") or "").strip()
     if not betreff:
         return None
+    melder_id = data.get("melder_id")
+    if (isinstance(melder_id, bool) or not isinstance(melder_id, int)
+            or melder_id not in (contact_ids or ())):
+        if melder_id is not None:
+            LOG.info("LLM schlug melder_id %r vor, die nicht in der "
+                     "Kandidatenliste steht - verworfen.", melder_id)
+        melder_id = None
     return MailTriageResult(art=art, betreff=shorten_subject(betreff),
-                            beschreibung=beschreibung)
+                            beschreibung=beschreibung, melder_id=melder_id)
 
 
 class MailTriager:
     """Betreff und Beschreibung für je ein Mail-Ticket."""
 
     def __init__(self, cfg, client, llm, state, origin_lookup,
-                 clock=time.time):
+                 clock=time.time, contacts_lookup=None):
         self.cfg = cfg
         self.client = client
         self.llm = llm
@@ -236,6 +270,9 @@ class MailTriager:
         # ticket_id -> Dict aus db.fetch_origin_mail ({} = keine Mail,
         # None = DB nicht da)
         self.origin_lookup = origin_lookup
+        # company_id -> Ansprechpartner aus db.company_contacts (None = DB
+        # nicht da); ohne Lookup wählt das LLM keine Person.
+        self.contacts_lookup = contacts_lookup
         self.clock = clock
         # LLM-Urteile dieses Laufs - im dry-run steht nichts im State.
         self._automatic = set()
@@ -350,7 +387,8 @@ class MailTriager:
                      "(mehr) aus der Mail - bleibt.", ticket_id)
             return "manuell angepasst"
 
-        result = self._ask_llm(mail, system_sender)
+        contacts = [] if system_sender else self._person_candidates(ticket)
+        result = self._ask_llm(mail, system_sender, contacts)
         if result.art == ART_AUTOMATIC:
             self._automatic.add(ticket_id)
             LOG.info("Ticket %d: Mail von %s ist laut LLM maschinell "
@@ -373,6 +411,10 @@ class MailTriager:
         if content_free:
             update["content"] = result.beschreibung
             notes.append("Beschreibung gesetzt")
+        if result.melder_id:
+            assign_person(update, result.melder_id)
+            notes.append("Person %s" % contact_name(contacts,
+                                                     result.melder_id))
         url = ticket_url(self.cfg.tanss.base_url, ticket_id,
                          ticket.get("companyId"))
         if content_free:
@@ -448,17 +490,34 @@ class MailTriager:
             names.append(name)
         return names
 
-    def _ask_llm(self, mail, system_sender=False):
+    def _person_candidates(self, ticket):
+        """Die Ansprechpartner, unter denen das LLM die Person sucht - leer,
+        wenn keine Person (mehr) zuzuweisen ist."""
+        if (not self.cfg.mail_triage.assign_person
+                or self.contacts_lookup is None
+                or not may_assign_person(ticket)):
+            return []
+        contacts = self.contacts_lookup(ticket.get("companyId"))
+        if contacts is None:
+            # Die Aufbereitung soll an der Personensuche nicht scheitern.
+            LOG.info("Ticket %d: Ansprechpartner nicht ladbar - keine "
+                     "Person.", ticket.get("id") or 0)
+            return []
+        return contacts
+
+    def _ask_llm(self, mail, system_sender=False, contacts=None):
         """LLM-Aufruf; wirft bei Ausfall oder unbrauchbarer Antwort."""
         # Zugangsdaten gehören nicht in den API-Aufruf (masking.py)
         user = mask_secrets(build_mail_user_prompt(
             mail.get("sender"), mail.get("subject"), mail.get("text"),
-            self.cfg.mail_triage.content_limit, system_sender))
+            self.cfg.mail_triage.content_limit, system_sender, contacts))
         answer = self.llm.complete(
             build_mail_system_prompt(
                 self.cfg.llm.subject_abbreviations_extra),
             user, schema=MAIL_SCHEMA)
-        result = parse_mail_triage(answer, system_sender)
+        result = parse_mail_triage(
+            answer, system_sender,
+            {contact.get("id") for contact in contacts or []})
         if result is None:
             raise RuntimeError("LLM-Antwort nicht verwertbar: %.200s"
                                % answer)

@@ -17,17 +17,19 @@ Beschreibung: Findet neue Tickets mit Sprachaufnahmen durch minütliches
               Firmenzuweisungen aus dem Änderungsprotokoll
               (entity_changes) - hier setzt der erste Lauf nur die Cursor,
               damit ein Deployment keine Alttickets markiert.
-              Die Mail-Aufbereitung (Betreff/Beschreibung, Bündelung von
-              Systemmails) hängt an einer fünften Quelle: eingehende Mails,
-              die ein Ticket erzeugt haben (mails/bug_mails) - auch hier
-              setzt der erste Lauf nur den Cursor.
-Letzte Änderung: 2026-11-30
+              Die Mail-Aufbereitung (Firma und Person, Betreff/Beschreibung,
+              Bündelung von Systemmails) hängt an einer fünften Quelle:
+              eingehende Mails, die ein Ticket erzeugt haben
+              (mails/bug_mails) - auch hier setzt der erste Lauf nur den
+              Cursor.
+Letzte Änderung: 2026-12-04
 """
 
 import logging
 
 from . import db
 from .duplicates import KEY_PREFIX as DUPLICATE_KEY_PREFIX
+from .mail_assignment import KEY_PREFIX as ASSIGNMENT_KEY_PREFIX
 from .mail_triage import KEY_PREFIX as MAIL_TRIAGE_KEY_PREFIX
 from .system_mails import KEY_PREFIX as SYSTEM_MAIL_KEY_PREFIX
 from .processor import CLOSE_KEY_PREFIX, is_audio_file
@@ -77,7 +79,8 @@ class Poller:
                                                  DUPLICATE_RETRY_SECONDS))
         if self.enqueue_mail is not None:
             ok = self._poll_mail_tickets(mail_tickets) and ok
-            for prefix in (MAIL_TRIAGE_KEY_PREFIX, SYSTEM_MAIL_KEY_PREFIX):
+            for prefix in (ASSIGNMENT_KEY_PREFIX, MAIL_TRIAGE_KEY_PREFIX,
+                           SYSTEM_MAIL_KEY_PREFIX):
                 mail_tickets.update(self.state.failed_tickets(
                     prefix, DUPLICATE_RETRY_SECONDS))
         if self._duplicates_active:

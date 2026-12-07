@@ -124,9 +124,15 @@ def test_new_sections_have_defaults(tmp_path):
     assert cfg.empty_voicemail.max_seconds == 10
     assert cfg.system_mails.similarity_percent == 90
     assert "kunde@tele-x.abasoft-gmbh.de" in cfg.system_mails.exclude_senders
-    assert cfg.mail_loop.enabled is False
+    # erkennen und zusammenführen ja, abfangen erst mit Graph
+    assert cfg.mail_loop.enabled is True
+    assert cfg.mail_loop.intercept is False
     assert cfg.mail_loop.watch_minutes == 10
     assert cfg.graph.mailbox == "tanss@abasoft.de"
+    assert cfg.mail_assignment.enabled is True
+    assert cfg.mail_triage.assign_person is True
+    assert cfg.mail_assignment.kubez_labels == ["Kubez aus System"]
+    assert cfg.mail_assignment.name_labels == ["Name"]
 
 
 def test_new_sections_are_read_from_toml(tmp_path):
@@ -137,7 +143,9 @@ def test_new_sections_are_read_from_toml(tmp_path):
         '[system_mails]\nsimilarity_percent = 85\nsenders = ["@x.example"]\n'
         '[graph]\ntenant_id = "t-1"\nclient_id = "c-1"\n'
         'private_key_file = "schluessel.pem"\n'
-        '[mail_loop]\nwatch_minutes = 5\nquarantine_folder = "Q"\n',
+        '[mail_loop]\nwatch_minutes = 5\nquarantine_folder = "Q"\n'
+        '[mail_assignment]\nenabled = false\n'
+        'name_labels = ["Ansprechpartner"]\n',
         encoding="utf-8")
     cfg = load_config(config_path=str(path),
                       env_path=str(tmp_path / "fehlt.env"))
@@ -152,14 +160,18 @@ def test_new_sections_are_read_from_toml(tmp_path):
     assert cfg.graph.private_key_file.endswith("schluessel.pem")
     assert cfg.mail_loop.watch_minutes == 5
     assert cfg.mail_loop.quarantine_folder == "Q"
+    assert cfg.mail_assignment.enabled is False
+    assert cfg.mail_assignment.name_labels == ["Ansprechpartner"]
 
 
-def test_mail_loop_needs_graph_settings(tmp_path):
+def test_mail_loop_needs_graph_settings_only_to_intercept(tmp_path):
     cfg = Config()
     cfg.tanss.username = cfg.tanss.password = "x"
     cfg.llm.provider = "none"
-    assert cfg.check() == []
-    cfg.mail_loop.enabled = True
+    cfg.graph.private_key_file = str(tmp_path / "fehlt.pem")
+    cfg.graph.certificate_file = str(tmp_path / "fehlt-auch.pem")
+    assert cfg.mail_loop.enabled and cfg.check() == []
+    cfg.mail_loop.intercept = True
     cfg.graph.private_key_file = str(tmp_path / "fehlt.pem")
     cfg.graph.certificate_file = str(tmp_path / "fehlt-auch.pem")
     problems = "\n".join(cfg.check())

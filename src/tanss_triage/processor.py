@@ -16,8 +16,9 @@ Beschreibung: Verarbeitet ein einzelnes Ticket: Audio-Anhänge finden,
               solange er noch generisch ist, die Beschreibung nur, solange
               die Starface-Boilerplate darin steht.
               Leere Sprachnachrichten (aufgelegt, nur Piepton) unter einer
-              einstellbaren Länge werden mit einer Leistung geschlossen.
-Letzte Änderung: 2026-11-30
+              einstellbaren Länge werden mit einer Leistung geschlossen
+              und dem Programm selbst zugewiesen.
+Letzte Änderung: 2026-12-04
 """
 
 import logging
@@ -481,7 +482,8 @@ class Processor:
                      seconds, text)
             return
         try:
-            support["employeeId"] = self.client.current_employee_id()
+            employee_id = self.client.current_employee_id()
+            support["employeeId"] = employee_id
             self.client.create_support(support)
         except Exception as error:
             retry = self.state.mark_failed(close_key(ticket_id), ticket_id,
@@ -495,6 +497,11 @@ class Processor:
         closing["statusId"] = int(settings.done_status_id)
         if not closing.get("companyId"):
             closing["companyId"] = company_id
+        # Zuweisung an das Programm selbst (den API-Benutzer); eine schon
+        # vergebene bleibt.
+        if (settings.assign_to_self and employee_id
+                and not closing.get("assignedToEmployeeId")):
+            closing["assignedToEmployeeId"] = int(employee_id)
         try:
             apply_ticket_update(self.client, ticket_id, closing)
         except Exception as error:

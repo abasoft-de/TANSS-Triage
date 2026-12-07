@@ -48,7 +48,7 @@ DEFAULT_ABBREVIATIONS = [
     "KT (Kartenterminal)", "KL (Kartenleser)", "SMC-KT", "HBA", "TI",
     "AP (Arbeitsplatz)", "HO (Homeoffice)", "HZV", "PAL", "PSÄ",
     "RE (Rechnung)", "DaSi (Datensicherung)",
-    "MDB (Medikamentendatenbank)", "OT (Online-Terminkalender)",
+    "MDB (Medikamentendatenbank)", "OTK (Online-Terminkalender)",
     "FiBu", "GOÄ", "LANR", "ÜW (Überweisung)", "RR (Rückruf)",
 ]
 

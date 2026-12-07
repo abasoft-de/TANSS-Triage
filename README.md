@@ -4,9 +4,12 @@ Transkribiert Sprachnachrichten aus TANSS-Tickets mit lokalem Whisper und
 bereitet Starface-Voicemail-Tickets automatisch auf: Transkript als
 Kommentar, Betreff und Beschreibung per LLM, Firma und Melder per
 Rufnummernvergleich. Außerdem markiert es **potenzielle Ticket-Duplikate**
-beim selben Kunden, bereitet **Mail-Tickets** genauso auf, schließt **leere
-Sprachnachrichten**, bündelt **gleichartige Systemmails** und stoppt
-**Mailschleifen** mit Autorespondern.
+beim selben Kunden, ordnet Mail-Tickets **Firma und Person** zu (EVA-Formular
+per KUBEZ und Namensfeld, sonst per LLM), bereitet **Mail-Tickets** genauso
+auf, schließt **leere
+Sprachnachrichten**, bündelt **gleichartige Systemmails** und räumt
+**Mailschleifen** mit Autorespondern auf (mit Graph-Zugang stoppt es sie
+auch).
 
 Version: siehe [VERSION](VERSION) - Änderungen: [CHANGELOG.md](CHANGELOG.md)
 
@@ -215,6 +218,64 @@ Was man wissen sollte:
   als Duplikat, solange das Vorgänger-Ticket offen ist; Zweigstellen
   eines Kunden werden nicht übergreifend verglichen.
 
+## Firma und Person von Mail-Tickets
+
+Jedes neue Mail-Ticket soll bei der richtigen Firma liegen und der Person
+zugewiesen sein, die geschrieben hat. Mails aus dem EVA-Supportformular
+melden beides selbst:
+
+```
+Praxis: Kundenkürzel GOLREU
+Kubez aus System: GOLREU
+EIO aus System: 304
+Name: Dr. Rozak
+```
+
+TANSS legt das Ticket trotzdem ohne Firma an. TANSS-Triage ordnet zu, in
+dieser Reihenfolge:
+
+1. **Formular-Mail, ohne LLM** (`[mail_assignment]`, erkannt am Feld
+   "Kubez aus System"):
+   - **Firma**: der KUBEZ (`firmen.displayID`), wenn er genau einer nicht
+     gesperrten Firma gehört und das Ticket noch keiner Firma gehört.
+     Unbekannte, mehrdeutige oder leere Kürzel stehen nur im Journal.
+   - **Person**: der Eintrag im Feld "Name" gegen die aktiven
+     Ansprechpartner der Firma - der Nachname muss passen, bei mehreren
+     mit gleichem Nachnamen entscheidet der Vorname; Titel und Anrede
+     ("Dr.", "Fr.", "Praxis") zählen nicht.
+2. **Sonst entscheidet das LLM** der [Mail-Triage](#mail-tickets-aufbereiten)
+   (`[mail_triage] assign_person`): bei freien Mails und bei
+   Formular-Mails, deren Name keinen oder mehrere Ansprechpartner trifft.
+   Es bekommt die Ansprechpartner der Firma (Name, Funktion, E-Mail) und
+   wählt die Person, die geschrieben hat - am Namen in Formular, Gruß
+   oder Signatur oder an ihrer eigenen Adresse; gemeinsame Adressen wie
+   `info@` zählen nicht. Im Zweifel wählt es niemanden. Systemmeldungen
+   bekommen keine Person.
+
+Die Person wird **Zuweisung** und - falls noch leer - **Melder**. Bei
+freien Mails setzt TANSS den Melder oft schon selbst nach der
+Absenderadresse; der bleibt. Zugewiesen wird nur, wenn die Zuweisung leer
+ist oder bloß auf die Firma des Tickets zeigt - eine Person, die schon
+zugewiesen ist, bleibt. Ohne Firma gibt es keine Person: freie Mails von
+unbekannten Absendern ordnen weiter die Kolleg*innen zu.
+
+Die Zuordnung läuft vor der Mail-Aufbereitung; die Firmenzuordnung landet
+im Änderungsprotokoll, im nächsten Poll-Takt folgt darüber die
+Duplikatprüfung - mit Firma, Person und schon aufbereitetem Betreff.
+
+Nachgemessen an den Formular-Tickets Oktober bis Dezember 2026:
+
+- Firma: 765 von 809 ordneten die Kolleg*innen genau dem gemeldeten KUBEZ
+  zu. Teilen sich Praxen ein EVA-System (Gesundheitszentrum) oder hat ein
+  Kunde Zweigstellen, meldet EVA den KUBEZ des Systems (etwa jedes
+  sechzigste Ticket); die Firma korrigieren dann die Kolleg*innen.
+- Person: Der Name traf in 72 % genau einen Ansprechpartner, und zu 90 %
+  den, den auch die Kolleg*innen zugewiesen haben. Der Rest sind oft feste
+  Gewohnheiten (bei einer Praxis geht jedes Ticket an dieselbe MFA) oder
+  doppelt angelegte Ansprechpartner. Telefon und E-Mail taugen dafür
+  nicht: Praxisnummer und `info@` hängen meist an irgendeinem
+  Ansprechpartner.
+
 ## Mail-Tickets aufbereiten
 
 Tickets, die TANSS aus einer eingegangenen E-Mail anlegt, tragen den
@@ -258,6 +319,10 @@ Beschreibung im Stil der Hotline, so wie den Starface-Tickets
   und Zeilen wie "Absenderin: ...", "Rückruf unter: ...", "Arbeitsplatz:
   ...". Genannte Ticketnummern bleiben als "Bezug: Ticket #..." erhalten.
   Die Originalmail hängt weiter am Ticket.
+- **Person:** Gehört das Ticket einer Firma und ist noch keine Person
+  zugewiesen, wählt das LLM im selben Aufruf die schreibende Person aus
+  den Ansprechpartnern der Firma
+  ([Firma und Person](#firma-und-person-von-mail-tickets)).
 - Zugangsdaten werden vor dem LLM-Aufruf geschwärzt (`[masking]`).
 
 In beiden Aufbereitungen (Sprachnachricht und Mail) nennt die Beschreibung
@@ -276,6 +341,9 @@ Leistung an und setzt das Ticket auf erledigt (`[empty_voicemail]`).
   API-Benutzer, Text z. B. "Sprachnachricht ohne Inhalt (4 s) - automatisch
   geschlossen." War der Anrufer keiner Firma zuzuordnen, gehen Ticket und
   Leistung an `fallback_company_id` (ABASTU).
+- Zuweisung: Das Ticket wird beim Schließen dem API-Benutzer zugewiesen,
+  also dem Triage-Programm selbst - eine schon vergebene Zuweisung bleibt
+  (`assign_to_self`).
 - Geschlossen wird nur, wenn **jede** Aufnahme des Tickets leer war, der
   Betreff noch der generische von Starface war und der Status noch "neu"
   oder "gesichtet" ist.
@@ -315,19 +383,30 @@ sich für TANSS-Mails kein Auto-Response-Header setzen. Antwortet ein
 Autoresponder des Kunden auf die Bestätigung, legt TANSS daraus wieder ein
 Ticket an und bestätigt es - ein Ticket pro Minute.
 
-Die Schleifen-Wache (`[mail_loop]`, eigener Thread) unterbricht das:
+Die Schleifen-Wache (`[mail_loop]`, eigener Thread) räumt auf und - mit
+Graph-Zugang - unterbricht die Schleife:
 
 1. **Erkennung** in der TANSS-Datenbank, alle `detect_interval_seconds`:
-   Eine Wache für einen Absender beginnt, sobald eine Mail mit
-   Auto-Antwort-Header ein Ticket erzeugt hat - oder, für Autoresponder
-   ohne Header, sobald derselbe Absender innerhalb von `watch_minutes` zum
-   zweiten Mal mit einer gleichartigen Mail ein Ticket erzeugt.
-2. **Abfangen**: Solange eine Wache läuft, liest das Programm das Postfach
+   Eine Wache beginnt, sobald eine Mail mit Auto-Antwort-Header ein Ticket
+   erzeugt hat - oder, für Autoresponder ohne Header, sobald derselbe
+   Absender innerhalb von `watch_minutes` zum zweiten Mal mit einer
+   gleichartigen Mail ein Ticket erzeugt. Bewacht wird die Absenderadresse.
+   Antwortet eine zweite Adresse auf **dieselbe** Mail (gleiches
+   `In-Reply-To` - etwa `info@` und das per Weiterleitung beteiligte
+   `rezeption@` einer Praxis), gehört sie zur selben Wache.
+   Eine Schleife entsteht nur aus *Antworten*: Selbst erzeugte Meldungen
+   (`Auto-Submitted: auto-generated`, etwa Sicherheitswarnungen oder
+   Portal-Benachrichtigungen) lösen nie eine Wache aus, werden nicht
+   zusammengeführt und nicht abgefangen - die bündelt die
+   Systemmail-Prüfung.
+2. **Abfangen** (nur mit `intercept = true` und `[graph]`): Solange eine
+   Wache läuft, liest das Programm das Postfach
    alle `poll_interval_seconds` über Microsoft Graph. Eine Mail des
    bewachten Absenders wird in den Ordner `quarantine_folder` verschoben
    (er wird angelegt, wenn er fehlt), wenn sie eine automatische Antwort
-   ist: Sie trägt einen Auto-Antwort-Header (`Auto-Submitted`,
-   `X-Autoreply`, `X-Autorespond`, `Precedence: auto_reply`) - oder, bei
+   ist: Sie trägt einen Auto-Antwort-Header (`Auto-Submitted:
+   auto-replied`, `X-Autoreply`, `X-Autorespond`, `Precedence:
+   auto_reply`) - oder, bei
    Autorespondern ohne Header, Betreff und Text gleichen der Schleifenmail
    zu `similarity_percent`. Zeitstempel in Betreff und Text stören den
    Vergleich nicht. Alles andere von diesem Absender bleibt liegen, auch
@@ -338,8 +417,25 @@ Die Schleifen-Wache (`[mail_loop]`, eigener Thread) unterbricht das:
    "Mailschleife erkannt" mit Absender, zusammengeführten Tickets und den
    abgefangenen Mails (Zeit, Betreff). Der Inhalt der abgefangenen Mails
    bleibt im Quarantäne-Ordner. Originalticket ist das Ticket, auf dessen
-   Mail die erste Schleifenmail antwortete; lässt es sich nicht ermitteln,
-   das erste Schleifenticket.
+   Mail die erste Schleifenmail antwortete:
+   - über ihr `In-Reply-To`, wenn die Mail in der Datenbank steht;
+   - sonst das Ticket, aus dem TANSS bis 15 Minuten vorher an eine der
+     bewachten Adressen geschrieben hat - meist der Auslöser: Eine Kollegin antwortet der
+     Praxis, deren Autoresponder antwortet ohne Ticketnummer im Betreff.
+     Die Message-ID ausgehender Mails speichert TANSS nicht, Empfänger und
+     Versandzeit schon (`mails_receivers`);
+   - sonst das Ticket, das derselbe Absender kurz vorher ausgelöst hat;
+   - sonst das erste Schleifenticket.
+
+**Ohne Graph** (`intercept = false`, Voreinstellung) erkennt die Wache die
+Schleife und führt jedes Schleifenticket zusammen, sobald es da ist; sie
+fängt aber nichts ab - die Schleife läuft weiter, bis der Autoresponder
+schweigt oder jemand eingreift. Der Hinweis-Kommentar sagt das und kommt
+nur einmal je Schleife; weitere Zusammenführungen stehen im Journal.
+
+Tickets aus Auto-Antworten (`Auto-Submitted: auto-replied`, `X-Autoreply`
+...) lässt die Duplikatprüfung aus, solange die Wache läuft: Ein Hinweis
+"pot. Duplikat" wanderte sonst beim Zusammenführen mit ins Originalticket.
 
 Wettlauf: TANSS holt das Postfach minütlich ab, die Auto-Antwort kommt
 Sekunden nach der Bestätigung. Liegt die Erkennung ungünstig zum Abholtakt,
@@ -377,8 +473,8 @@ Die Wache meldet sich als Anwendung mit Zertifikat an (kein Client-Secret).
    python -m tanss_triage --graph-check             # legt den Quarantäne-Ordner an
    ```
 
-6. `[mail_loop] enabled = true` setzen und den Dienst neu starten. `folder`
-   muss der Ordner sein, den TANSS abholt (in TANSS am Postfach
+6. `[mail_loop] intercept = true` setzen und den Dienst neu starten.
+   `folder` muss der Ordner sein, den TANSS abholt (in TANSS am Postfach
    eingestellt).
 
 ## Einrichtung
@@ -448,6 +544,14 @@ Ausrollen von der Windows-Entwicklung aus: `.\deploy.ps1 -Server <host>`
 (kopiert Quellen nach `/home/tanss/listings/TANSS-Triage`, lässt `.env`,
 `config.toml`, `state.db` und die Graph-Schlüssel `*.pem` auf dem Server
 unangetastet).
+
+Anmeldung: Geht sie per Schlüssel (`-Key` oder ssh-agent), fragt das
+Skript nichts. Sonst fragt es das Passwort **einmal** ab und reicht es
+über `SSH_ASKPASS` an alle ssh- und scp-Aufrufe weiter - wie `sshpass`,
+das es für Windows nicht gibt. Das Passwort steht dabei in keiner Datei
+und auf keiner Befehlszeile, nur in einer Umgebungsvariable des
+Skriptlaufs, die am Ende wieder gelöscht wird. Für einen Lauf ohne
+Rückfrage kann es vorab in `$env:TANSS_DEPLOY_PASSWORD` stehen.
 
 ## Bedienung
 

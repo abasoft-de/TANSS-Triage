@@ -124,16 +124,30 @@ class FakeLlm:
         return self.answers.pop(0)
 
 
-def _triager(tmp_path, llm, mail=MAIL, client=None, dry_run=False):
+def _triager(tmp_path, llm, mail=MAIL, client=None, dry_run=False,
+             contacts=None):
     cfg = Config()
     cfg.state.db_path = str(tmp_path / "state.db")
     cfg.dry_run = dry_run
     state = State(cfg.state.db_path)
     client = client or FakeClient()
+    contacts_lookup = None
+    if contacts is not None:
+        contacts_lookup = (lambda company_id: None) if contacts == "down" \
+            else (lambda company_id: contacts.get(company_id, []))
     triager = MailTriager(cfg=cfg, client=client, llm=llm, state=state,
                           origin_lookup=lambda ticket_id: mail,
-                          clock=lambda: STAMP_TIME)
+                          clock=lambda: STAMP_TIME,
+                          contacts_lookup=contacts_lookup)
     return triager, client, state
+
+
+CONTACTS = {369: [
+    {"id": 501, "vorname": "Erika", "nachname": "Beispiel",
+     "funktion": "MFA", "email": "e.beispiel@praxis.example"},
+    {"id": 502, "vorname": "", "nachname": "Muster", "funktion": "Arzt",
+     "email": "info@praxis.example"}]}
+ANSWER_WITH_PERSON = json.dumps(dict(json.loads(ANSWER), melder_id=501))
 
 
 # -- Prompt und Parser -------------------------------------------------------
@@ -197,6 +211,105 @@ def test_form_mail_gets_subject_and_description(tmp_path):
     # höchstens einmal
     triager.process_ticket(5010)
     assert len(llm.calls) == 1
+
+
+# -- Person per LLM ----------------------------------------------------------
+
+def test_system_prompt_explains_the_person_choice():
+    prompt = build_mail_system_prompt()
+    assert '"melder_id"' in prompt and "Mögliche Ansprechpartner" in prompt
+    assert "info@" in prompt and "null" in prompt
+
+
+def test_llm_picks_the_writer_from_the_contacts(tmp_path):
+    llm = FakeLlm(ANSWER_WITH_PERSON)
+    triager, client, _ = _triager(tmp_path, llm, contacts=CONTACTS)
+    triager.process_ticket(5010)
+
+    user = llm.calls[0][1]
+    assert "Mögliche Ansprechpartner (id: Name, E-Mail):" in user
+    assert "501: Erika Beispiel (MFA), e.beispiel@praxis.example" in user
+    update = client.updates[0][1]
+    assert (update["linkTypeId"], update["linkId"]) == (3, 501)
+    assert update["remitterId"] == 501
+    assert update["title"].startswith("AP 347")
+
+
+def test_company_link_is_upgraded_to_the_person(tmp_path):
+    ticket = dict(TICKET, linkTypeId=2, linkId=369)
+    llm = FakeLlm(ANSWER_WITH_PERSON)
+    triager, client, _ = _triager(tmp_path, llm, client=FakeClient(ticket),
+                                  contacts=CONTACTS)
+    triager.process_ticket(5010)
+    assert client.updates[0][1]["linkId"] == 501
+
+
+def test_existing_remitter_stays(tmp_path):
+    ticket = dict(TICKET, remitterId=502)
+    llm = FakeLlm(ANSWER_WITH_PERSON)
+    triager, client, _ = _triager(tmp_path, llm, client=FakeClient(ticket),
+                                  contacts=CONTACTS)
+    triager.process_ticket(5010)
+    update = client.updates[0][1]
+    assert update["remitterId"] == 502 and update["linkId"] == 501
+
+
+def test_melder_id_outside_the_list_is_dropped(tmp_path):
+    answer = json.dumps(dict(json.loads(ANSWER), melder_id=999))
+    llm = FakeLlm(answer)
+    triager, client, _ = _triager(tmp_path, llm, contacts=CONTACTS)
+    triager.process_ticket(5010)
+    update = client.updates[0][1]
+    assert update["remitterId"] == 0 and "linkTypeId" not in update
+
+
+def test_no_list_when_a_person_is_already_assigned(tmp_path):
+    ticket = dict(TICKET, linkTypeId=3, linkId=502)
+    llm = FakeLlm(ANSWER_WITH_PERSON)
+    triager, client, _ = _triager(tmp_path, llm, client=FakeClient(ticket),
+                                  contacts=CONTACTS)
+    triager.process_ticket(5010)
+    assert "Mögliche Ansprechpartner" not in llm.calls[0][1]
+    assert client.updates[0][1]["linkId"] == 502
+
+
+def test_no_person_without_company(tmp_path):
+    ticket = dict(TICKET, companyId=0)
+    llm = FakeLlm(ANSWER_WITH_PERSON)
+    triager, client, _ = _triager(tmp_path, llm, client=FakeClient(ticket),
+                                  contacts=CONTACTS)
+    triager.process_ticket(5010)
+    assert "Mögliche Ansprechpartner" not in llm.calls[0][1]
+    assert client.updates[0][1]["remitterId"] == 0
+
+
+def test_system_mail_gets_no_person(tmp_path):
+    answer = json.dumps(dict(json.loads(SYSTEM_ANSWER), melder_id=501))
+    llm = FakeLlm(answer)
+    triager, client, _ = _triager(tmp_path, llm, mail=SYSTEM_MAIL,
+                                  client=FakeClient(SYSTEM_TICKET),
+                                  contacts=CONTACTS)
+    triager.process_ticket(5010)
+    assert "Mögliche Ansprechpartner" not in llm.calls[0][1]
+    assert client.updates[0][1]["remitterId"] == 0
+
+
+def test_person_choice_can_be_switched_off(tmp_path):
+    llm = FakeLlm(ANSWER_WITH_PERSON)
+    triager, client, _ = _triager(tmp_path, llm, contacts=CONTACTS)
+    triager.cfg.mail_triage.assign_person = False
+    triager.process_ticket(5010)
+    assert "Mögliche Ansprechpartner" not in llm.calls[0][1]
+    assert client.updates[0][1]["remitterId"] == 0
+
+
+def test_contacts_outage_does_not_block_the_triage(tmp_path):
+    llm = FakeLlm(ANSWER_WITH_PERSON)
+    triager, client, _ = _triager(tmp_path, llm, contacts="down")
+    triager.process_ticket(5010)
+    update = client.updates[0][1]
+    assert update["title"].startswith("AP 347")
+    assert update["remitterId"] == 0
 
 
 def test_secrets_are_masked_before_the_llm_sees_them(tmp_path):

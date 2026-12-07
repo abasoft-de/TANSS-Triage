@@ -142,6 +142,26 @@ exclude_senders = ["mailer-daemon@", "postmaster@"]
 system_mails = true
 # Firmen, deren Mail-Tickets unangetastet bleiben (100000 = ABASTU).
 exclude_company_ids = [100000]
+# Das LLM wählt die schreibende Person aus den Ansprechpartnern der Firma
+# (Zuweisung; Melder, falls leer) - bei freien Mails und bei
+# Formular-Mails, deren Name niemanden eindeutig traf. Nur, solange keine
+# Person zugewiesen ist.
+assign_person = true
+
+[mail_assignment]
+# Mails aus dem EVA-Supportformular melden Kundenkürzel und Person
+# ("Kubez aus System: GOLREU", "Name: Dr. Rozak"). Ohne LLM bekommt das
+# Ticket die Firma mit genau diesem KUBEZ (firmen.displayID, eindeutig,
+# nicht gesperrt; nur, wenn es noch keiner Firma gehört) und die Person,
+# deren Nachname im Namensfeld steht (Zuweisung, Melder falls leer).
+# Trifft der Name niemanden eindeutig, entscheidet das LLM der
+# Mail-Triage ([mail_triage] assign_person). Danach folgt die
+# Duplikatprüfung.
+enabled = true
+# Feldnamen, in dieser Reihenfolge gesucht. Das KUBEZ-Feld kennzeichnet
+# zugleich die Formular-Mail.
+kubez_labels = ["Kubez aus System"]
+name_labels = ["Name"]
 
 [empty_voicemail]
 # Leere Sprachnachrichten (aufgelegt, nur Piepton), die kürzer als
@@ -166,6 +186,9 @@ done_status_id = 1000
 open_status_ids = [1, 2]
 # Firma für Ticket und Leistung, wenn der Anrufer nicht zuzuordnen war.
 fallback_company_id = 100000
+# Das geschlossene Ticket dem API-Benutzer (dem Programm selbst) zuweisen,
+# solange es niemandem zugewiesen ist.
+assign_to_self = true
 
 [system_mails]
 # Gleichartige Systemmails (Monitoring, Backup, Gerätemeldungen) werden ins
@@ -205,12 +228,14 @@ certificate_file = "graph-cert.pem"
 mailbox = "tanss@abasoft.de"
 
 [mail_loop]
-# Mailschleifen (TANSS-Bestätigung <-> Autoresponder des Kunden): die
-# nächste Schleifenmail wird vor TANSS aus dem Postfach genommen und in
-# einen Quarantäne-Ordner verschoben, die schon entstandenen Tickets
-# werden ins Originalticket zusammengeführt. Erst nach der
-# Graph-Einrichtung einschalten.
-enabled = false
+# Mailschleifen (TANSS-Bestätigung <-> Autoresponder des Kunden): erkennen
+# und die Schleifentickets ins Originalticket zusammenführen. Dafür genügt
+# die TANSS-Datenbank.
+enabled = true
+# Zusätzlich die nächste Schleifenmail vor TANSS aus dem Postfach nehmen
+# und in einen Quarantäne-Ordner verschieben - erst dann endet die
+# Schleife. Braucht [graph]; erst nach der Graph-Einrichtung einschalten.
+intercept = false
 # Ordner, den TANSS abholt (bekannter Name wie "inbox" oder Ordner-ID), und
 # der Quarantäne-Ordner (wird angelegt, wenn er fehlt).
 folder = "inbox"

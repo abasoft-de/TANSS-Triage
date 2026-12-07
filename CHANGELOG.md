@@ -5,6 +5,86 @@ Alle nennenswerten Änderungen an TANSS-Triage stehen in dieser Datei.
 Das Format folgt [Keep a Changelog](https://keepachangelog.com/de/1.1.0/),
 die Versionierung folgt [SemVer](https://semver.org/lang/de/) (x.y.z).
 
+## [0.12.0] - 2026-12-04
+
+### Hinzugefügt
+
+- **Formular-Mails zuordnen** (`mail_assignment.py`,
+  `[mail_assignment]`, ohne LLM): Mails aus dem EVA-Supportformular melden
+  den Kundenkürzel der Praxis und den Namen der Person ("Kubez aus System:
+  GOLREU", "Name: Dr. Rozak"); TANSS legt das Ticket trotzdem ohne Firma
+  an.
+  - **Firma**: Das Ticket bekommt sofort die Firma mit genau diesem KUBEZ -
+    nur, wenn der Kürzel eindeutig einer nicht gesperrten Firma gehört und
+    das Ticket noch keiner Firma gehört. Die Duplikatprüfung folgt dadurch
+    gleich danach statt erst nach der Zuordnung von Hand. Nachgemessen an
+    809 Formular-Tickets seit 01.10.: 765 ordneten die Kolleg*innen genau
+    dem gemeldeten KUBEZ zu, 13 einer anderen Firma - meist der
+    Zweigstelle (SCHBRU -> SCHBRU1, EGLAMM -> EGLAMM-AS) -, 30 hatten ein
+    leeres Feld. Anlass: #261605.
+  - **Person**: Der Name wird gegen die aktiven Ansprechpartner der Firma
+    abgeglichen (Nachname, bei Gleichstand der Vorname; Titel und Anrede
+    zählen nicht). Passt genau einer, wird er Zuweisung und - falls leer -
+    Melder. Nachgemessen an 814 Formular-Tickets: eindeutig in 72 %,
+    davon zu 90 % die Person, die auch die Kolleg*innen zugewiesen haben.
+    Telefon und E-Mail taugen dafür nicht (Praxisnummer und info@ hängen
+    an irgendeinem Ansprechpartner).
+- **Person per LLM** (`[mail_triage] assign_person`): Bei freien Mails
+  und Formular-Mails, deren Name keinen Ansprechpartner eindeutig trifft,
+  wählt das LLM der Mail-Triage die schreibende Person aus den
+  Ansprechpartnern der Firma (Name, Funktion, E-Mail) - im Zweifel keine.
+  Die id wird gegen die Liste geprüft. Nur bei Mails von Menschen, nicht
+  bei Systemmeldungen.
+- Für beide gilt: Zugewiesen wird nur, wenn die Zuweisung leer ist oder
+  bloß auf die Firma des Tickets zeigt; der Melder nur, wenn er leer ist
+  (bei freien Mails setzt ihn TANSS oft schon selbst nach der
+  Absenderadresse). Ohne Firma gibt es keine Person.
+
+### Geändert
+
+- **Ausrollen mit einer Passwortabfrage** (`deploy.ps1`): Klappt die
+  Anmeldung nicht per Schlüssel, fragt das Skript das Passwort einmal ab
+  und reicht es über `SSH_ASKPASS` an alle ssh- und scp-Aufrufe weiter
+  (Ersatz für `sshpass`). Bisher fragte jeder der fünf Aufrufe einzeln.
+  Ohne Rückfrage: `$env:TANSS_DEPLOY_PASSWORD`.
+- **Leere Sprachnachrichten zugewiesen** (`[empty_voicemail]
+  assign_to_self`, voreingestellt an): Beim automatischen Schließen wird
+  das Ticket dem API-Benutzer zugewiesen, also dem Triage-Programm selbst,
+  solange es niemandem zugewiesen ist. Bisher blieb die Zuweisung leer und
+  wurde von Hand nachgetragen. Anlass: #261635.
+- **Schleifen-Wache ohne Graph** (`[mail_loop]`): `enabled` heißt jetzt
+  "erkennen und zusammenführen" und ist voreingestellt an - dafür genügt
+  die TANSS-Datenbank. Das Abfangen im Postfach ist ein eigener Schalter,
+  `intercept` (aus, braucht `[graph]`). Ohne Abfangen läuft die Schleife
+  weiter; jedes neue Schleifenticket wird zusammengeführt, der
+  Hinweis-Kommentar sagt das und kommt nur einmal je Schleife. Anlass:
+  261508-261511 (03.12.2026), vier Auto-Antworten in einer Minute, die
+  von Hand zusammengeführt werden mussten.
+- Antworten zwei Adressen auf **dieselbe** Mail (gleiches `In-Reply-To`,
+  etwa `info@` und das per Weiterleitung beteiligte `rezeption@` einer
+  Praxis), gehören sie zu einer Wache und landen im selben Originalticket.
+  Bewacht wird weiter je Absenderadresse.
+- Nur **Antworten** zählen: Eine Wache beginnt nur noch bei
+  `Auto-Submitted: auto-replied`, `X-Autoreply`, `X-Autorespond` oder
+  `Precedence: auto_reply` (bzw. der Wiederholung einer fast gleichen Mail
+  ohne Header). Selbst erzeugte Meldungen (`auto-generated`) waren bisher
+  mitgezählt - zwei Benachrichtigungen desselben Dienstes in zehn Minuten
+  hätten als Mailschleife gegolten. Sie bleiben jetzt der
+  Systemmail-Bündelung.
+- **Originalticket** auch über die letzte ausgehende Mail: Schreibt eine
+  Kollegin der Praxis und deren Autoresponder antwortet ohne Ticketnummer,
+  ist das Ticket dieser Mail das Original. TANSS speichert die Message-ID
+  ausgehender Mails nicht, Empfänger und Versandzeit schon
+  (`mails_receivers`). Im Fall oben wäre das #260736 gewesen.
+- Die **Duplikatprüfung** lässt Tickets aus Auto-Antworten aus, solange
+  die Wache läuft - ihr Hinweis wanderte sonst beim Zusammenführen ins
+  Originalticket.
+
+### Hinweis zum Update
+
+- Steht in der `config.toml` auf dem Server `[mail_loop] enabled = false`,
+  bleibt die Wache aus - für den Betrieb ohne Graph auf `true` setzen.
+
 ## [0.11.0] - 2026-11-30
 
 ### Hinzugefügt

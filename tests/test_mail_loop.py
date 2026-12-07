@@ -9,15 +9,18 @@ Beschreibung: Prüft die Mailschleifen-Wache: Beginn einer Wache (Header
               Nacharbeit in TANSS (Zusammenführen, Hinweis-Kommentar).
               Die Abfolge entspricht einer echten Schleife (Autoresponder
               antwortet im Minutentakt auf jede Eingangsbestätigung), mit
-              erfundenen Adressen und Texten.
-Letzte Änderung: 2026-11-30
+              erfundenen Adressen und Texten. Dazu der Betrieb ohne
+              Postfach (nur erkennen und zusammenführen) und eine Praxis,
+              deren zwei Adressen einander antworten.
+Letzte Änderung: 2026-12-03
 """
 
 from types import SimpleNamespace
 
 from tanss_triage.config import Config
 from tanss_triage.graph import GraphError
-from tanss_triage.mail_loop import (CURSOR, NOTICE_TITLE, MailLoopGuard,
+from tanss_triage.mail_loop import (CURSOR, NOTICE_NOT_STOPPED, NOTICE_TITLE,
+                                    SKIP_REASON, MailLoopGuard,
                                     belongs_to_loop, build_notice)
 from tanss_triage.state import State
 from tanss_triage.tanss_client import TanssApiError
@@ -100,22 +103,32 @@ class FakeClient:
 class Harness:
     """Wache mit gefakter Datenbank, Graph, Client und Uhr."""
 
-    def __init__(self, tmp_path, graph=None, client=None, dry_run=False):
+    def __init__(self, tmp_path, graph=None, client=None, dry_run=False,
+                 intercept=True):
         self.cfg = Config()
         self.cfg.state.db_path = str(tmp_path / "state.db")
         self.cfg.mail_loop.enabled = True
+        self.cfg.mail_loop.intercept = intercept
         self.cfg.tanss.base_url = "https://tanss.abasoft.de"
         self.cfg.dry_run = dry_run
         self.state = State(self.cfg.state.db_path)
-        self.graph = graph or FakeGraph()
+        self.graph = (graph or FakeGraph()) if intercept else None
         self.client = client or FakeClient()
         self.now = NOW
         self.rows = []                  # was die Datenbank an Mails kennt
         self.known = set()              # Message-IDs, die TANSS schon hat
         self.by_message_id = {}         # Message-ID -> Ticket
         self.previous = {}              # Ticket -> Vorgänger des Absenders
+        self.outbound = {}              # Empfänger -> Ticket der TANSS-Mail
+        self.outbound_calls = []
         self.origins = {}               # Ticket -> Ursprungsmail
         self.jobs = []
+
+        def outbound_ticket(recipients, before, since):
+            self.outbound_calls.append((list(recipients), before, since))
+            return next((self.outbound[recipient] for recipient in recipients
+                         if recipient in self.outbound), 0)
+
         lookups = SimpleNamespace(
             max_mail_id=lambda: max([row["mail_id"] for row in self.rows]
                                     + [1000]),
@@ -125,6 +138,7 @@ class Harness:
                 value for value in ids if value in self.known},
             ticket_by_message_id=lambda message_id, since:
                 self.by_message_id.get(message_id, 0),
+            outbound_ticket=outbound_ticket,
             previous_ticket_of_sender=lambda sender, before_id, since:
                 self.previous.get(before_id, 0),
             fetch_origin_mail=lambda ticket_id: self.origins.get(ticket_id,
@@ -206,6 +220,36 @@ def test_ignored_senders_start_no_watch(tmp_path):
         _row(5004, 1004, sender="support@abasoft.de"),
         _row(5005, 1005, sender="starface@tele-x.abasoft-gmbh.de"))
     assert harness.guard.watches == {}
+
+
+def test_generated_notifications_start_no_watch(tmp_path):
+    """Zwei gleiche Benachrichtigungen (auto-generated) desselben Dienstes
+    in einer Minute: keine Antwort auf TANSS, also keine Schleife."""
+    generated = {"auto-submitted": "auto-generated"}
+    notice = ("Neue Anmeldung bei Ihrem Konto am 03.12.2026 um 12:26 Uhr. "
+              "Waren Sie das nicht, ändern Sie bitte Ihr Passwort.")
+    harness = Harness(tmp_path, intercept=False)
+    harness.arrive(_row(5001, 1001, sender="sicherheit@konto.example",
+                        headers=generated, subject="Sicherheitswarnung",
+                        text=notice))
+    harness.now += 60
+    harness.arrive(_row(5002, 1002, created=NOW + 60,
+                        sender="sicherheit@konto.example", headers=generated,
+                        subject="Sicherheitswarnung",
+                        text=notice.replace("12:26", "12:27")))
+    assert harness.guard.watches == {} and harness.jobs == []
+
+
+def test_generated_mail_of_a_watched_sender_is_neither_merged_nor_caught(
+        tmp_path):
+    generated = {"auto-submitted": "auto-generated"}
+    graph = FakeGraph([dict(_message("GEN"), headers=dict(generated))])
+    harness = Harness(tmp_path, graph=graph)
+    harness.arrive(_row(5001, 1001))
+    harness.arrive(_row(5002, 1002, headers=generated))
+    harness.guard.poll_mailbox()
+    assert harness.guard.watches[SENDER].tickets == [5001]
+    assert graph.moved == []
 
 
 def test_plain_customer_mail_starts_no_watch(tmp_path):
@@ -445,8 +489,120 @@ def test_failed_merge_is_logged_not_raised(tmp_path):
     assert harness.client.comments == []
 
 
-def test_inactive_without_graph(tmp_path):
+def test_without_graph_the_guard_still_runs(tmp_path):
     harness = Harness(tmp_path)
-    assert harness.guard.active
+    assert harness.guard.active and harness.guard.intercepting
     harness.guard.graph = None
+    assert harness.guard.active and not harness.guard.intercepting
+    harness.cfg.mail_loop.enabled = False
     assert not harness.guard.active
+
+
+# -- mehrere Adressen, eine Schleife -----------------------------------------
+
+def test_two_addresses_answering_the_same_mail_are_one_loop(tmp_path):
+    """Wie 261508-261511 am 03.12.2026: Eine Kollegin schreibt der Praxis
+    aus Ticket 4000 an info@; info@ und rezeption@ (Weiterleitung)
+    antworten mit Abwesenheitsnotizen auf dieselbe Mail, danach jede auf
+    die Eingangsbestätigung der anderen. Ohne Postfach-Zugriff: alles
+    landet im Ticket 4000."""
+    harness = Harness(tmp_path, intercept=False)
+    harness.outbound[SENDER] = 4000
+    harness.origins[4000] = _row(4000, 900, headers={},
+                                 sender="support@abasoft.de",
+                                 subject="[abasoft-Ticket #4000] Konnektor",
+                                 text="Guten Tag, anbei die Anleitung.")
+    rezeption = "rezeption@praxis-beispiel.example"
+    prescriptions = ("Rezepte und Überweisungen bestellen Sie bitte über "
+                     "unseren digitalen Telefonassistenten.")
+    harness.arrive(
+        _row(5001, 1001, sender=rezeption, subject="Rezepte Bestellung",
+             text=prescriptions, reply_to="<1692@tanss-openjdk>"),
+        _row(5002, 1002, reply_to="<1692@tanss-openjdk>"))
+    harness.now += 10
+    harness.arrive(
+        _row(5003, 1003, created=NOW + 10,
+             reply_to="<best-5001@tanss.abasoft.de>"),
+        _row(5004, 1004, created=NOW + 10, sender=rezeption,
+             subject="Rezepte Bestellung", text=prescriptions,
+             reply_to="<best-5002@tanss.abasoft.de>"))
+    watches = harness.guard.watches
+    assert sorted(watches) == [SENDER, rezeption]
+    assert watches[SENDER] is watches[rezeption]
+    harness.run_jobs()
+
+    assert harness.client.merges == [(5001, 4000), (5002, 4000),
+                                     (5003, 4000), (5004, 4000)]
+    # die ausgehende Mail wird an der ersten Schleifenmail gemessen, für
+    # alle beteiligten Adressen
+    assert harness.outbound_calls == [([rezeption, SENDER], NOW,
+                                       NOW - 15 * 60)]
+    (ticket_id, title, body, internal), = harness.client.comments
+    assert ticket_id == 4000 and title == NOTICE_TITLE
+    assert "Absender: %s, %s" % (rezeption, SENDER) in body
+    assert NOTICE_NOT_STOPPED in body
+
+
+def test_without_graph_later_tickets_are_merged_without_comment(tmp_path):
+    harness = Harness(tmp_path, intercept=False)
+    harness.arrive(_row(5001, 1001), _row(5002, 1002))
+    harness.run_jobs()
+    harness.now += 60
+    harness.arrive(_row(5003, 1003, created=NOW + 60))
+    harness.run_jobs()
+    assert harness.client.merges == [(5002, 5001), (5003, 5001)]
+    assert len(harness.client.comments) == 1
+
+
+def test_in_reply_to_comes_before_the_outbound_mail(tmp_path):
+    harness = Harness(tmp_path, intercept=False)
+    harness.by_message_id["<form-1@PCAnmeldung>"] = 4500
+    harness.outbound[SENDER] = 4000
+    harness.arrive(_row(5001, 1001, reply_to="<form-1@PCAnmeldung>"),
+                   _row(5002, 1002))
+    harness.run_jobs()
+    assert harness.client.merges == [(5001, 4500), (5002, 4500)]
+    assert harness.outbound_calls == []
+
+
+def test_same_domain_alone_makes_no_common_loop(tmp_path):
+    """Zwei Abwesenheitsnotizen bei einem Freemail-Anbieter, auf
+    verschiedene Mails: zwei Wachen, keine Schleife."""
+    harness = Harness(tmp_path, intercept=False)
+    harness.arrive(_row(5001, 1001, sender="anna@t-online.de",
+                        reply_to="<an-anna@tanss-openjdk>"),
+                   _row(5002, 1002, sender="bert@t-online.de",
+                        reply_to="<an-bert@tanss-openjdk>"))
+    watches = harness.guard.watches
+    assert sorted(watches) == ["anna@t-online.de", "bert@t-online.de"]
+    assert watches["anna@t-online.de"] is not watches["bert@t-online.de"]
+    harness.run_jobs()
+    assert harness.client.merges == []
+
+
+def test_shared_watch_ends_once(tmp_path):
+    harness = Harness(tmp_path, intercept=False)
+    harness.arrive(_row(5001, 1001, reply_to="<x@tanss-openjdk>"),
+                   _row(5002, 1002, sender="rezeption@praxis.example",
+                        reply_to="<x@tanss-openjdk>"))
+    harness.now += 11 * 60
+    harness.guard.expire()
+    assert harness.guard.watches == {}
+
+
+def test_auto_replies_skip_the_duplicate_check(tmp_path):
+    harness = Harness(tmp_path, intercept=False)
+    harness.origins[5001] = _row(5001, 1001)
+    harness.origins[5002] = _row(5002, 1002, headers={}, subject="Drucker",
+                                 text="Unser Drucker druckt nicht.")
+    harness.origins[5003] = _row(5003, 1003,
+                                 sender="MAILER-DAEMON@mail.example")
+    harness.origins[5004] = _row(5004, 1004, headers={
+        "auto-submitted": "auto-generated"})
+    assert harness.guard.loop_ticket_reason(5001) == SKIP_REASON
+    assert harness.guard.loop_ticket_reason(5002) == ""
+    assert harness.guard.loop_ticket_reason(5003) == ""   # Bounce
+    assert harness.guard.loop_ticket_reason(5004) == ""   # Systemmail
+    assert harness.guard.loop_ticket_reason(5099) == ""   # keine Mail
+    harness.cfg.mail_loop.enabled = False
+    assert harness.guard.loop_ticket_reason(5001) == ""

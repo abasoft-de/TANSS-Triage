@@ -692,6 +692,26 @@ def test_short_empty_voicemail_is_closed_with_a_support(tmp_path):
     # erst Betreff/Beschreibung, dann der Status
     assert [update["statusId"] for _, update in client.updates] == [1, 1000]
     assert client.updates[-1][1]["title"] == "Sprachnachricht ohne Inhalt"
+    # dem Programm selbst zugewiesen (#261635)
+    assert client.updates[-1][1]["assignedToEmployeeId"] == 10468
+    assert "assignedToEmployeeId" not in client.updates[0][1]
+
+
+def test_closed_empty_voicemail_keeps_an_existing_assignment(tmp_path):
+    ticket = dict(OPEN_TICKET, assignedToEmployeeId=3071)
+    client = _SupportClient(AUDIO_DOCUMENTS, STARFACE_HISTORY, ticket)
+    _silent_processor(tmp_path, client, llm=FakeLlm()).process_ticket(4711)
+    assert client.updates[-1][1]["statusId"] == 1000
+    assert client.updates[-1][1]["assignedToEmployeeId"] == 3071
+
+
+def test_assign_to_self_can_be_switched_off(tmp_path):
+    client = _SupportClient(AUDIO_DOCUMENTS, STARFACE_HISTORY, OPEN_TICKET)
+    processor = _silent_processor(tmp_path, client, llm=FakeLlm())
+    processor.cfg.empty_voicemail.assign_to_self = False
+    processor.process_ticket(4711)
+    assert client.updates[-1][1]["statusId"] == 1000
+    assert not client.updates[-1][1].get("assignedToEmployeeId")
 
 
 def test_empty_voicemail_without_llm_is_closed_too(tmp_path):
