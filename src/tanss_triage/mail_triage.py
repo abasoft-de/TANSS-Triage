@@ -22,7 +22,10 @@ Beschreibung: Gibt Tickets, die aus einer eingegangenen E-Mail entstanden
               Gehört das Ticket einer Firma und ist noch keine Person
               zugewiesen, wählt das LLM die schreibende Person aus den
               Ansprechpartnern der Firma (Melder und Zuweisung).
-Letzte Änderung: 2026-12-04
+              Meldet ein Mensch einen Praxisausfall, bekommt das Ticket
+              wie bei Sprachnachrichten das Präfix "SERVERAUSFALL !!",
+              Fälligkeit und Deadline sofort und den Tag DRINGEND.
+Letzte Änderung: 2026-12-07
 """
 
 import logging
@@ -35,13 +38,13 @@ from .contacts import (assign_person, contact_label, contact_name,
 from .duplicates import clean_mail_text, clip_text, compact_form
 from .masking import mask_secrets
 from .mime_text import extract_attachments
-from .processor import ticket_url
+from .processor import outage_title, tag_urgent, ticket_url
 from .similarity import is_similar, sender_matches
 from .system_mails import (is_auto_reply, is_automatic, is_system_mail,
                            title_is_mail_subject)
 from .tanss_client import TanssApiError, apply_ticket_update
-from .triage import (PERSON_RULES, SUBJECT_RULES, abbreviation_list,
-                     extract_json_object, shorten_subject)
+from .triage import (OUTAGE_RULES, PERSON_RULES, SUBJECT_RULES,
+                     abbreviation_list, extract_json_object, shorten_subject)
 
 LOG = logging.getLogger("tanss_triage.mail_triage")
 
@@ -72,7 +75,8 @@ danach, mit genau diesen Feldern:
   "betreff": "Ticketbetreff nach den Betreff-Regeln unten",
   "beschreibung": "Beschreibung nach den Regeln unten",
   "melder_id": id der schreibenden Person aus der Ansprechpartnerliste
-               oder null (Regel unten)
+               oder null (Regel unten),
+  "praxisausfall": true oder false (Regel unten)
 }
 
 Betreff-Regeln - so benennt die Hotline ihre Tickets:
@@ -117,6 +121,11 @@ Ansprechpartner ("melder_id"):
   Zuordnung ist schlimmer als keine. Ohne Liste, bei Systemmeldungen und
   Automatik immer null.
 
+%(ausfall)s
+- Nur ein Mensch meldet einen Praxisausfall: bei Systemmeldungen
+  ("Server offline", "Dienst gestoppt") und Automatik ist
+  "praxisausfall" immer false.
+
 Art der Mail:
 - "mensch": ein Mensch hat die Mail geschrieben oder über ein Formular
   abgeschickt - auch wenn sie kurz oder formlos ist. Im Zweifel "mensch".
@@ -160,8 +169,10 @@ MAIL_SCHEMA = {
         "betreff": {"type": "string"},
         "beschreibung": {"type": "string"},
         "melder_id": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+        "praxisausfall": {"type": "boolean"},
     },
-    "required": ["art", "betreff", "beschreibung", "melder_id"],
+    "required": ["art", "betreff", "beschreibung", "melder_id",
+                 "praxisausfall"],
     "additionalProperties": False,
 }
 
@@ -176,6 +187,7 @@ class MailTriageResult:
     betreff: str
     beschreibung: str
     melder_id: int | None = None
+    praxisausfall: bool = False
 
     @property
     def automatisch(self):
@@ -195,7 +207,8 @@ def build_mail_system_prompt(extra_abbreviations=None):
         "kuerzel": abbreviation_list(extra_abbreviations)}
     persons = PERSON_RULES % {"person": "Absender", "personin": "Absenderin"}
     return MAIL_SYSTEM_PROMPT_TEMPLATE % {"regeln": rules,
-                                          "personen": persons}
+                                          "personen": persons,
+                                          "ausfall": OUTAGE_RULES}
 
 
 def mail_text_for_prompt(text, limit):
@@ -254,8 +267,12 @@ def parse_mail_triage(text, system_sender=False, contact_ids=None):
             LOG.info("LLM schlug melder_id %r vor, die nicht in der "
                      "Kandidatenliste steht - verworfen.", melder_id)
         melder_id = None
+    # Nur ein echtes true zählt - ein Fehlalarm macht ein Ticket unnötig
+    # dringend. Systemmeldungen und Automatik sind oben schon raus.
+    praxisausfall = data.get("praxisausfall") is True
     return MailTriageResult(art=art, betreff=shorten_subject(betreff),
-                            beschreibung=beschreibung, melder_id=melder_id)
+                            beschreibung=beschreibung, melder_id=melder_id,
+                            praxisausfall=praxisausfall)
 
 
 class MailTriager:
@@ -415,6 +432,16 @@ class MailTriager:
             assign_person(update, result.melder_id)
             notes.append("Person %s" % contact_name(contacts,
                                                      result.melder_id))
+        outage = self._is_outage(result)
+        if outage:
+            # Wie bei Sprachnachrichten: Präfix vor den neuen Betreff (ein
+            # von Hand geänderter bleibt), Fälligkeit und Deadline "jetzt".
+            if title_free:
+                update["title"] = outage_title(self.cfg, result.betreff)
+            now = int(self.clock())
+            update["dueDate"] = now
+            update["deadlineDate"] = now
+            notes.append("Praxisausfall")
         url = ticket_url(self.cfg.tanss.base_url, ticket_id,
                          ticket.get("companyId"))
         if content_free:
@@ -429,13 +456,23 @@ class MailTriager:
                      "%s\n%s", ticket_id, result.art, ", ".join(notes),
                      ticket.get("title"), update.get("title"),
                      result.beschreibung)
+            if outage:
+                tag_urgent(self.cfg, self.client, ticket_id)
             return "dry-run"
         apply_ticket_update(self.client, ticket_id, update)
+        if outage:
+            tag_urgent(self.cfg, self.client, ticket_id)
         LOG.info("Mail-Ticket %d aktualisiert (%s): %s - %s", ticket_id,
                  ", ".join(notes), update.get("title"), url)
         if result.art == ART_SYSTEM:
             return DETAIL_SYSTEM
         return "umgeschrieben (%s)" % ", ".join(notes)
+
+    def _is_outage(self, result):
+        """Praxisausfall laut LLM - und für Mails eingeschaltet."""
+        settings = self.cfg.outage
+        return bool(result.praxisausfall and result.art == ART_HUMAN
+                    and settings.enabled and settings.mail_tickets)
 
     def _stamped_name(self, file_name, present):
         """Dateiname mit Verarbeitungszeitpunkt:

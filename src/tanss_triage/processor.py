@@ -18,7 +18,7 @@ Beschreibung: Verarbeitet ein einzelnes Ticket: Audio-Anhänge finden,
               Leere Sprachnachrichten (aufgelegt, nur Piepton) unter einer
               einstellbaren Länge werden mit einer Leistung geschlossen
               und dem Programm selbst zugewiesen.
-Letzte Änderung: 2026-12-04
+Letzte Änderung: 2026-12-07
 """
 
 import logging
@@ -48,6 +48,35 @@ LINK_TYPE_EMPLOYEE = 3
 # Fehlversuch ("failed") lässt den Poller das Ticket später erneut
 # einreihen.
 CLOSE_KEY_PREFIX = "emptyclose:"
+
+
+def outage_title(cfg, subject):
+    """Betreff eines Praxisausfalls: mit Präfix, in der Feldlänge."""
+    return shorten_subject(cfg.outage.title_prefix + subject)
+
+
+def tag_urgent(cfg, client, ticket_id):
+    """Hängt den Praxisausfall-Tag an; vorhandene Tags bleiben stehen.
+
+    Ein Fehler hier ist kein Grund, die Verarbeitung abzubrechen - der
+    Rest des Tickets ist dann schon geschrieben.
+    """
+    tag_id = cfg.outage.tag_id
+    if not tag_id:
+        return
+    if cfg.dry_run:
+        LOG.info("[dry-run] Ticket %d: Tag %d würde gesetzt.",
+                 ticket_id, tag_id)
+        return
+    try:
+        present = {tag.get("id") for tag in
+                   client.get_ticket_tags(ticket_id) or []}
+        if tag_id in present:
+            return
+        client.add_ticket_tag(ticket_id, tag_id)
+    except Exception as error:
+        LOG.warning("Ticket %d: Tag %d ließ sich nicht setzen: %s",
+                    ticket_id, tag_id, error)
 
 
 def close_key(ticket_id):
@@ -737,8 +766,7 @@ class Processor:
     def _title_for(self, triage_result):
         """Neuer Betreff; bei Praxisausfall mit Präfix, in der Feldlänge."""
         if self._is_outage(triage_result, True):
-            return shorten_subject(self.cfg.outage.title_prefix
-                                   + triage_result.betreff)
+            return outage_title(self.cfg, triage_result.betreff)
         return triage_result.betreff
 
     def _set_department(self, ticket, update, notes):
@@ -758,25 +786,8 @@ class Processor:
                                       or "#%d" % department_id))
 
     def _tag_urgent(self, ticket_id):
-        """Hängt den Praxisausfall-Tag an; vorhandene Tags bleiben stehen.
-
-        Ein Fehler hier ist kein Grund, die Verarbeitung abzubrechen - der
-        Rest des Tickets ist dann schon geschrieben.
-        """
-        tag_id = self.cfg.outage.tag_id
-        if self.cfg.dry_run:
-            LOG.info("[dry-run] Ticket %d: Tag %d würde gesetzt.",
-                     ticket_id, tag_id)
-            return
-        try:
-            present = {tag.get("id") for tag in
-                       self.client.get_ticket_tags(ticket_id) or []}
-            if tag_id in present:
-                return
-            self.client.add_ticket_tag(ticket_id, tag_id)
-        except Exception as error:
-            LOG.warning("Ticket %d: Tag %d ließ sich nicht setzen: %s",
-                        ticket_id, tag_id, error)
+        """Hängt den Praxisausfall-Tag an (siehe tag_urgent)."""
+        tag_urgent(self.cfg, self.client, ticket_id)
 
     def _company_label(self, company_id, assignment=None):
         """KUBEZ der Firma für Log und Notizen; notfalls die nackte ID.

@@ -8,7 +8,7 @@ Beschreibung: Konfiguration von TANSS-Triage. Secrets kommen aus der .env
               werden relativ zum Projektstamm gesucht, damit ein systemd-Dienst
               und ein manueller Aufruf dieselben Werte sehen. check() liefert
               Klartextfehler statt Ausnahmen beim Laden.
-Letzte Änderung: 2026-12-04
+Letzte Änderung: 2026-12-07
 """
 
 import os
@@ -103,6 +103,8 @@ class OutageConfig:
     # LLM): Fälligkeit und Deadline sofort, Betreff mit Präfix, Tag
     # (tag.id, 53 = "DRINGEND"; 0 = kein Tag).
     enabled: bool = True
+    # Auch Mail-Tickets prüfen (Mail-Triage); Systemmeldungen zählen nie.
+    mail_tickets: bool = True
     title_prefix: str = "SERVERAUSFALL !! "
     tag_id: int = 53
     tag_name: str = "DRINGEND"      # nur fürs Log

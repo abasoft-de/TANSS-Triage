@@ -5,6 +5,19 @@ Alle nennenswerten Änderungen an TANSS-Triage stehen in dieser Datei.
 Das Format folgt [Keep a Changelog](https://keepachangelog.com/de/1.1.0/),
 die Versionierung folgt [SemVer](https://semver.org/lang/de/) (x.y.z).
 
+## [0.13.0] - 2026-12-07
+
+### Hinzugefügt
+
+- **Praxisausfall auch bei Mail-Tickets**: Die Mail-Triage fragt das LLM
+  im selben Aufruf, ob die Praxis insgesamt nicht arbeiten kann - mit
+  derselben Regel wie bei Sprachnachrichten (`OUTAGE_RULES`, gemeinsam
+  genutzt). Dann bekommt das Ticket den Betreff "SERVERAUSFALL !! ..."
+  (ein von Hand geänderter bleibt), Fälligkeit und Deadline sofort und den
+  Tag DRINGEND. Das gilt nur für Mails von Menschen; Systemmeldungen
+  ("Server offline") zählen nie, weil sie oft kommen und sich häufig von
+  selbst erledigen. Ausschalten mit `[outage] mail_tickets = false`.
+
 ## [0.12.0] - 2026-12-04
 
 ### Hinzugefügt

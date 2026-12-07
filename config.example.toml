@@ -83,6 +83,7 @@ name = "HLE"                      # nur fürs Log
 # API-Benutzer braucht dafür die Rechte "Ticket-System: Fälligkeit
 # bearbeiten" und "Ticket-System: Deadline bearbeiten".
 enabled = true
+mail_tickets = true               # auch Mail-Tickets (nur von Menschen)
 title_prefix = "SERVERAUSFALL !! "
 tag_id = 53                       # tag.id von "DRINGEND"; 0 = kein Tag
 tag_name = "DRINGEND"             # nur fürs Log

@@ -60,7 +60,8 @@ Für jedes gefundene Ticket:
      noch keiner Abteilung zugewiesen ist (`[departments]`).
    - **Praxisausfall** (erkennt das LLM: Server weg, Praxis kann nicht
      arbeiten): Betreff "SERVERAUSFALL !! ...", Fälligkeit und Deadline
-     sofort, Tag DRINGEND (`[outage]`).
+     sofort, Tag DRINGEND (`[outage]`) - ebenso bei Mail-Tickets
+     ([Mail-Tickets aufbereiten](#mail-tickets-aufbereiten)).
    - **Überschreib-Schutz**: Betreff wird nur ersetzt, solange er noch mit
      "Sie haben eine Sprachnachricht" beginnt; die Beschreibung nur, solange
      die Starface-Boilerplate ("WARNUNG: EXTERNE NACHRICHT" / "STARFACE")
@@ -323,6 +324,13 @@ Beschreibung im Stil der Hotline, so wie den Starface-Tickets
   zugewiesen, wählt das LLM im selben Aufruf die schreibende Person aus
   den Ansprechpartnern der Firma
   ([Firma und Person](#firma-und-person-von-mail-tickets)).
+- **Praxisausfall:** Schreibt ein Mensch, dass die Praxis nicht arbeiten
+  kann (Server weg, EVA startet nirgends), gilt dasselbe wie bei
+  Sprachnachrichten: Betreff "SERVERAUSFALL !! ..." (ein von Hand
+  geänderter Betreff bleibt), Fälligkeit und Deadline sofort, Tag
+  DRINGEND. Systemmeldungen wie "Server offline" zählen nie - sie kommen
+  oft und erledigen sich häufig von selbst. Ausschalten mit `[outage]
+  mail_tickets = false`.
 - Zugangsdaten werden vor dem LLM-Aufruf geschwärzt (`[masking]`).
 
 In beiden Aufbereitungen (Sprachnachricht und Mail) nennt die Beschreibung

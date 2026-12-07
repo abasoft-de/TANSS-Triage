@@ -15,7 +15,7 @@ Beschreibung: Baut aus dem Transkript einer Sprachnachricht per LLM einen
               Antwort ist striktes JSON - bei Claude per Schema erzwungen
               (TRIAGE_SCHEMA); was nicht parsebar ist, führt zu "kein Update"
               statt zu einem kaputten Ticket.
-Letzte Änderung: 2026-11-30
+Letzte Änderung: 2026-12-07
 """
 
 import json
@@ -82,6 +82,21 @@ Personen in der Beschreibung:
 - Dasselbe gilt für die Zeile nach dem Anliegen: "%(personin)s: Frau
   Müller" statt "%(person)s: Frau Müller"."""
 
+# Praxisausfall - gilt für Sprachnachrichten und Mails gleichermaßen.
+OUTAGE_RULES = """\
+Praxisausfall - gesondert kennzeichnen:
+- "praxisausfall": true, wenn die Praxis insgesamt nicht arbeiten kann:
+  Server ausgefallen oder nicht erreichbar, EVA startet an keinem
+  Arbeitsplatz, "Praxis steht still", "nichts geht mehr", "wir können
+  nicht arbeiten" - auch indirekt gesagt ("brauchen dringend Hilfe,
+  damit wir arbeiten können").
+- false bei allem, was nur einen Teil betrifft: ein einzelner
+  Arbeitsplatz oder ein Gerät, Internet oder TI allein (KIM, eRP,
+  Kartenlesen), solange in EVA weitergearbeitet werden kann. Im Zweifel
+  false - ein Fehlalarm macht ein Ticket unnötig dringend.
+- Den Betreff formulierst du wie immer; die Kennzeichnung als
+  Serverausfall setzt das Programm selbst davor."""
+
 SYSTEM_PROMPT_TEMPLATE = """\
 Du bereitest Voicemail-Tickets in einem IT-Ticketsystem (TANSS) auf. Die
 Anrufer sind Kunden eines IT-Systemhauses für Arztpraxen (Software EVA).
@@ -122,18 +137,7 @@ darin sicher wiedererkennst (Name im Transkript passt eindeutig), setze
 "melder_id" auf dessen id (Zahl). Im Zweifel null - eine falsche Zuordnung
 ist schlimmer als keine.
 
-Praxisausfall - gesondert kennzeichnen:
-- "praxisausfall": true, wenn die Praxis insgesamt nicht arbeiten kann:
-  Server ausgefallen oder nicht erreichbar, EVA startet an keinem
-  Arbeitsplatz, "Praxis steht still", "nichts geht mehr", "wir können
-  nicht arbeiten" - auch indirekt gesagt ("brauchen dringend Hilfe,
-  damit wir arbeiten können").
-- false bei allem, was nur einen Teil betrifft: ein einzelner
-  Arbeitsplatz oder ein Gerät, Internet oder TI allein (KIM, eRP,
-  Kartenlesen), solange in EVA weitergearbeitet werden kann. Im Zweifel
-  false - ein Fehlalarm macht ein Ticket unnötig dringend.
-- Den Betreff formulierst du wie immer; die Kennzeichnung als
-  Serverausfall setzt das Programm selbst davor.
+%(ausfall)s
 
 Wörter, die wie Passwörter oder Zugangsdaten aussehen, sind im Transkript
 durch [geschwärzt] ersetzt - übernimm sie weder in Betreff noch
@@ -188,7 +192,8 @@ def build_system_prompt(extra_abbreviations=None):
         "kuerzel": abbreviation_list(extra_abbreviations)}
     persons = PERSON_RULES % {"person": "Anrufer", "personin": "Anruferin"}
     return SYSTEM_PROMPT_TEMPLATE % {"regeln": rules, "personen": persons,
-                                     "leer": EMPTY_TRANSCRIPT_SUBJECT}
+                                     "leer": EMPTY_TRANSCRIPT_SUBJECT,
+                                     "ausfall": OUTAGE_RULES}
 
 
 def build_user_prompt(transcript, caller_number="", voicemail_box="",

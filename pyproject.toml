@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tanss-triage"
-version = "0.12.0"
+version = "0.13.0"
 description = "Transkribiert Sprachnachrichten aus TANSS-Tickets (lokales Whisper), bereitet Starface- und Mail-Tickets per LLM auf, markiert potenzielle Duplikate, bündelt Systemmails und stoppt Mailschleifen"
 readme = "README.md"
 requires-python = ">=3.10"

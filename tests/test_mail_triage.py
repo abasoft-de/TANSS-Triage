@@ -8,7 +8,7 @@ Beschreibung: Prüft die Aufbereitung von Mail-Tickets: Prompt-Aufbau,
               Systemabsender, ausgenommene Firma), den Überschreib-Schutz
               je Feld, das Urteil "automatisch" und das Verhalten bei
               Fehlern und im dry-run.
-Letzte Änderung: 2026-11-30
+Letzte Änderung: 2026-12-07
 """
 
 import json
@@ -85,9 +85,11 @@ STAMPED = "SystemReport_2026-12-02_09-49-36.xml"
 
 class FakeClient:
     def __init__(self, ticket=TICKET, error=None, documents=None,
-                 upload_error=None):
+                 upload_error=None, tags=None):
         self.ticket = ticket
         self.error = error
+        self.tags = list(tags or [])
+        self.added_tags = []
         self.updates = []
         self.documents = documents or []
         self.upload_error = upload_error
@@ -103,6 +105,13 @@ class FakeClient:
 
     def get_documents(self, ticket_id):
         return list(self.documents)
+
+    def get_ticket_tags(self, ticket_id):
+        return [{"id": tag_id} for tag_id in self.tags]
+
+    def add_ticket_tag(self, ticket_id, tag_id):
+        self.added_tags.append(tag_id)
+        self.tags.append(tag_id)
 
     def upload_document(self, ticket_id, file_name, data, *, content_type,
                         description, internal):
@@ -537,6 +546,88 @@ def test_database_outage_is_retried(tmp_path):
     triager, client, state = _triager(tmp_path, FakeLlm(), mail=None)
     triager.process_ticket(5010)
     assert state.failed_tickets("mailtriage:") == [5010]
+
+
+# -- Praxisausfall -------------------------------------------------------------
+
+OUTAGE_ANSWER = json.dumps({
+    "art": "mensch", "betreff": "Server nicht erreichbar, EVA startet nicht",
+    "beschreibung": "Fr. Beispiel meldet, dass EVA an keinem Arbeitsplatz "
+                    "startet.", "melder_id": None, "praxisausfall": True})
+
+
+def test_mail_prompt_and_schema_ask_for_an_outage():
+    prompt = build_mail_system_prompt()
+    assert '"praxisausfall": true oder false' in prompt
+    assert "Praxis steht still" in prompt
+    assert "Nur ein Mensch meldet einen Praxisausfall" in prompt
+    assert "praxisausfall" in MAIL_SCHEMA["required"]
+
+
+def test_parser_reads_the_outage_only_for_people():
+    assert parse_mail_triage(OUTAGE_ANSWER).praxisausfall is True
+    assert parse_mail_triage(ANSWER).praxisausfall is False
+    as_text = json.dumps(dict(json.loads(OUTAGE_ANSWER), praxisausfall="true"))
+    assert parse_mail_triage(as_text).praxisausfall is False
+    system = json.dumps(dict(json.loads(SYSTEM_ANSWER), praxisausfall=True))
+    assert parse_mail_triage(system).praxisausfall is False
+    # bekannter Systemabsender: auch ein "mensch" meldet keinen Ausfall
+    assert parse_mail_triage(OUTAGE_ANSWER,
+                             system_sender=True).praxisausfall is False
+
+
+def test_outage_mail_gets_prefix_dates_and_tag(tmp_path):
+    triager, client, state = _triager(tmp_path, FakeLlm(OUTAGE_ANSWER))
+    triager.process_ticket(5010)
+    (_, update), = client.updates
+    assert update["title"] == ("SERVERAUSFALL !! Server nicht erreichbar, "
+                               "EVA startet nicht")
+    assert update["dueDate"] == update["deadlineDate"] == int(STAMP_TIME)
+    assert client.added_tags == [53]            # DRINGEND
+    assert "Praxisausfall" in state.detail(item_key(5010))
+
+
+def test_normal_mail_gets_no_dates_and_no_tag(tmp_path):
+    triager, client, _ = _triager(tmp_path, FakeLlm(ANSWER))
+    triager.process_ticket(5010)
+    (_, update), = client.updates
+    assert "dueDate" not in update and "deadlineDate" not in update
+    assert client.added_tags == []
+
+
+def test_outage_keeps_a_manually_changed_mail_title(tmp_path):
+    renamed = FakeClient(ticket=dict(TICKET, title="Server weg -> RR"))
+    triager, client, _ = _triager(tmp_path, FakeLlm(OUTAGE_ANSWER),
+                                  client=renamed)
+    triager.process_ticket(5010)
+    (_, update), = client.updates
+    assert update["title"] == "Server weg -> RR"
+    assert update["dueDate"] == int(STAMP_TIME)
+    assert client.added_tags == [53]
+
+
+def test_outage_tag_is_not_added_twice_to_a_mail_ticket(tmp_path):
+    tagged = FakeClient(tags=[53])
+    triager, client, _ = _triager(tmp_path, FakeLlm(OUTAGE_ANSWER),
+                                  client=tagged)
+    triager.process_ticket(5010)
+    assert client.added_tags == []
+
+
+def test_outage_for_mail_tickets_can_be_switched_off(tmp_path):
+    triager, client, _ = _triager(tmp_path, FakeLlm(OUTAGE_ANSWER))
+    triager.cfg.outage.mail_tickets = False
+    triager.process_ticket(5010)
+    (_, update), = client.updates
+    assert update["title"].startswith("Server nicht erreichbar")
+    assert "dueDate" not in update and client.added_tags == []
+
+
+def test_outage_dry_run_sets_no_tag(tmp_path):
+    triager, client, _ = _triager(tmp_path, FakeLlm(OUTAGE_ANSWER),
+                                  dry_run=True)
+    triager.process_ticket(5010)
+    assert client.updates == [] and client.added_tags == []
 
 
 def test_dry_run_writes_nothing(tmp_path):
