@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tanss-triage"
-version = "0.13.0"
+version = "0.13.1"
 description = "Transkribiert Sprachnachrichten aus TANSS-Tickets (lokales Whisper), bereitet Starface- und Mail-Tickets per LLM auf, markiert potenzielle Duplikate, bündelt Systemmails und stoppt Mailschleifen"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -14,6 +14,9 @@ dependencies = [
     "python-dotenv>=1.0",
     "anthropic>=1.4,<2",
     "faster-whisper>=1.1",
+    # PyAV 19 kennt das metadata_errors von faster-whisper 1.2.1 nicht mehr
+    # (TypeError beim Dekodieren jeder Sprachnachricht).
+    "av>=11,<19",
     "pymysql>=1.1",
     "msal>=1.28",
     "tomli>=2.0; python_version < '3.11'",

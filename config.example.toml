@@ -191,6 +191,28 @@ fallback_company_id = 100000
 # solange es niemandem zugewiesen ist.
 assign_to_self = true
 
+[auto_reply]
+# Automatische Antworten an Menschen (Praxis-Info für Patienten,
+# Abwesenheitsnotiz), die ein eigenes Ticket erzeugt haben, werden mit
+# einer Leistung geschlossen und dem API-Benutzer zugewiesen. Erkannt am
+# Auto-Antwort-Header oder - ohne Header - vom LLM der Mail-Triage.
+# Meldungen von Geräten und Programmen sowie Unzustellbarkeitsmeldungen
+# bleiben offen.
+enabled = true
+# Wartezeit: die Schleifen-Wache geht vor (sie beobachtet watch_minutes).
+# Gehört das Ticket danach zu einer Schleife, wurde es zusammengeführt,
+# bearbeitet oder jemandem zugewiesen, bleibt es.
+delay_minutes = 15
+support_type_id = 55
+duration_minutes = 0
+accounting_type_id = 1
+internal = true
+text = "Automatische Rückantwort - automatisch geschlossen."
+done_status_id = 1000
+open_status_ids = [1, 2]
+fallback_company_id = 100000
+assign_to_self = true
+
 [system_mails]
 # Gleichartige Systemmails (Monitoring, Backup, Gerätemeldungen) werden ins
 # schon offene Ticket derselben Art zusammengeführt - ohne LLM. Gleichartig:
@@ -215,7 +237,8 @@ exclude_senders = ["kunde@tele-x.abasoft-gmbh.de",
 
 [graph]
 # Microsoft Graph für die Mailschleifen-Wache: Anmeldung als Anwendung mit
-# Zertifikat (kein Client-Secret). Die App-Registrierung braucht das
+# Client-Secret (GRAPH_CLIENT_SECRET, nur in der .env) oder, ohne Secret,
+# mit Zertifikat (die PEM-Dateien unten). Die App-Registrierung braucht das
 # Anwendungsrecht Mail.ReadWrite und sollte in Exchange Online auf dieses
 # eine Postfach beschränkt sein (README, "Graph-Zugang einrichten").
 # tenant_id und client_id dürfen stattdessen als GRAPH_TENANT_ID und
@@ -233,18 +256,29 @@ mailbox = "tanss@abasoft.de"
 # und die Schleifentickets ins Originalticket zusammenführen. Dafür genügt
 # die TANSS-Datenbank.
 enabled = true
-# Zusätzlich die nächste Schleifenmail vor TANSS aus dem Postfach nehmen
-# und in einen Quarantäne-Ordner verschieben - erst dann endet die
-# Schleife. Braucht [graph]; erst nach der Graph-Einrichtung einschalten.
+# Zusätzlich die nächste Schleifenmail vor TANSS aus dem Postfach löschen
+# (sie landet in "Gelöschte Elemente") - erst dann endet die Schleife.
+# Braucht [graph]; erst nach der Graph-Einrichtung einschalten.
 intercept = false
-# Ordner, den TANSS abholt (bekannter Name wie "inbox" oder Ordner-ID), und
-# der Quarantäne-Ordner (wird angelegt, wenn er fehlt).
+# Vorbeugend löschen (nur mit intercept): Das Postfach wird ständig
+# abgefragt, nicht nur während einer Wache, und jede automatische Antwort
+# auf eine Mail von TANSS ohne Ticketnummer im Betreff wird gelöscht - sie
+# gilt der Eingangsbestätigung und würde nur ein neues Ticket samt
+# Bestätigung erzeugen, den Beginn einer Schleife. Liegen bleibt sie, wenn
+# aus TANSS in den 15 Minuten davor jemand an den Absender geschrieben hat.
+# --graph-check markiert die Kandidaten mit [weg].
+prevent = false
+# Domäne der Message-IDs, die TANSS vergibt; leer = Host der base_url.
+tanss_message_domain = ""
+# Ordner, den TANSS abholt (bekannter Name wie "inbox" oder Ordner-ID).
 folder = "inbox"
-quarantine_folder = "TANSS-Triage Quarantäne"
-# Takt der Erkennung in der TANSS-Datenbank und - solange eine Wache
-# läuft - des Postfach-Abrufs, in Sekunden.
+# Takt der Erkennung in der TANSS-Datenbank und - nur solange eine Wache
+# läuft - des Postfach-Abrufs über Graph, in Sekunden. Der Postfach-Abruf
+# muss höchstens halb so lang sein wie der Abruf von TANSS (minütlich),
+# mindestens 10 s - das Graph-Kontingent teilt sich die Wache mit TANSS.
 detect_interval_seconds = 15
-poll_interval_seconds = 5
+poll_interval_seconds = 15
+tanss_fetch_seconds = 60
 # Dauer einer Wache; jeder Fang verlängert sie um diese Zeit.
 watch_minutes = 10
 # Abgefangen werden nur automatische Antworten: Mails mit
@@ -258,6 +292,11 @@ lookup_hours = 48
 ignore_senders = ["mailer-daemon@", "postmaster@"]
 # Schleifentickets ins Originalticket zusammenführen.
 merge = true
+# So lange nach dem Ende einer Wache gilt ihr Originalticket weiter: Lebt
+# die Schleife desselben Absenders wieder auf (etwa weil sein Mailserver
+# eine Antwort zurückhielt), wird ins alte Originalticket zusammengeführt
+# statt in ein neues Sammelticket. 0 = aus.
+resume_hours = 6
 
 [masking]
 # Passwörter und Zugangsdaten werden geschwärzt ("[geschwärzt]"), bevor ein

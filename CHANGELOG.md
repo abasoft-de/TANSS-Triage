@@ -5,6 +5,108 @@ Alle nennenswerten Änderungen an TANSS-Triage stehen in dieser Datei.
 Das Format folgt [Keep a Changelog](https://keepachangelog.com/de/1.1.0/),
 die Versionierung folgt [SemVer](https://semver.org/lang/de/) (x.y.z).
 
+## [0.13.1] - 2026-12-15
+
+### Hinzugefügt
+
+- **Automatische Antworten schließen** (`auto_reply.py`,
+  `[auto_reply]`): Tickets, die nur aus der automatischen Antwort eines
+  Postfachs an Menschen bestehen - Praxis-Info für Patienten,
+  Abwesenheitsnotiz, "Ihre Mail ist eingegangen" -, bekommen eine Leistung
+  ("Automatische Rückantwort - automatisch geschlossen.", Typ 55, 0 Min.),
+  werden dem API-Benutzer zugewiesen und geschlossen. Erkannt am
+  Auto-Antwort-Header oder, ohne Header, an der neuen Art "autoantwort"
+  der Mail-Triage. Meldungen von Geräten und Programmen (Backup,
+  Sensorwerte), Systemabsender und Unzustellbarkeitsmeldungen bleiben
+  offen. Anlass: #262095. Mit "Automatische Rückantwort" o. ä. von Hand
+  geschlossen wurden seit #250000 rund 270 Tickets - darunter auch
+  Unzustellbarkeits- und Rechnungsmails, die weiter offen bleiben.
+- **Vorrang der Schleifen-Wache:** Geschlossen wird erst nach
+  `delay_minutes` (15) und nur, wenn die Wache das Ticket nicht mehr
+  beobachtet und es keiner Schleife gehört (`MailLoopGuard.claim`). Die
+  Vormerkung steht im State (Status "pending") und übersteht einen
+  Neustart.
+- **Graph-Anmeldung mit Client-Secret:** `GRAPH_CLIENT_SECRET` in der
+  `.env` (nur dort) ersetzt das Zertifikat - für die App-Registrierung, die
+  auch TANSS nutzt. Ohne Secret bleibt es beim Zertifikat.
+- **Wieder aufgelebte Mailschleifen** (`[mail_loop] resume_hours`, 6):
+  Das Originalticket einer beendeten Wache gilt je Absender weiter.
+  Startet für denselben Absender eine neue Wache und lässt sich ihre
+  erste Schleifenmail keinem anderen Ticket zuordnen, wird ins alte
+  Originalticket zusammengeführt; der Hinweis-Kommentar nennt die
+  Fortsetzung. Hat jemand dem Absender inzwischen geschrieben, bleibt es
+  eine neue Schleife. Der Vermerk steht im State und übersteht einen
+  Neustart. Anlass: #262189 - der Mailserver einer Praxis hielt eine
+  Auto-Antwort 19 Minuten zurück, die Wache war ausgelaufen, die
+  fortgesetzte Schleife landete mit 132 Tickets in einem zweiten
+  Sammelticket neben #262152. Lehnt TANSS das Zusammenführen ins alte
+  Ticket ab (etwa weil es geschlossen ist), sucht die Wache ein neues
+  Originalticket, vergisst den Vermerk und nennt das alte Ticket im
+  Kommentar.
+- **Vorbeugend löschen** (`[mail_loop] prevent`, aus; nur mit
+  `intercept`): Die Wache fragt das Postfach ständig ab und löscht jede
+  automatische Antwort auf eine Mail von TANSS (`In-Reply-To` aus
+  `tanss_message_domain`, sonst Host der `base_url`) ohne Ticketnummer im
+  Betreff, bevor TANSS daraus ein Ticket samt Bestätigung macht. Liegen
+  bleibt sie, wenn aus TANSS in den 15 Minuten davor jemand an den
+  Absender schrieb. In 60 Tagen hätte das 406 Mails (42 Tickets, 11
+  Absender) getroffen. `--graph-check` markiert die Kandidaten mit
+  `[weg]`.
+
+### Behoben
+
+- **Schleifenmail im Postfach nicht wiedererkannt** (info@lohr-urologe.de,
+  15.12.2026): TANSS speichert Mails ohne Zeichensatz-Angabe mit "?" statt
+  Umlaut, Graph liefert sie richtig - der Textvergleich kam auf 87,8 %
+  statt der nötigen 90 %, die Wache ließ jede Schleifenmail liegen. Der
+  Vergleich setzt jetzt Umlaute, andere Nicht-ASCII-Zeichen und "?"
+  gleich (100 %).
+- **`Precedence: junk` gilt als Auto-Antwort:** So kennzeichnen klassische
+  Autoresponder ihre Antworten; in 30 Tagen waren es 16 Mails, alle
+  Auto-Antworten von Praxen. Die Wache beginnt damit schon beim ersten
+  Ticket und erkennt die Mail im Postfach am Header. `bulk` und `list`
+  (Newsletter, fremde Ticketsysteme) bleiben außen vor.
+- **Zusammengeführte Auto-Antworten nicht schließen:** Führte die Wache
+  ein Schleifenticket zusammen und startete der Dienst danach neu, wusste
+  die Wache nichts mehr davon - die Auto-Antwort-Erledigung wollte das
+  Ticket schließen, TANSS lehnte die Leistung ab
+  (`SUPPORT_VALIDATION_ERROR_WRONG_VALUE` für `ticketId`). Jetzt prüft sie
+  vorher in der Datenbank, ob die Mail noch am Ticket hängt, und nimmt
+  auch die Ablehnung als "zusammengeführt". Anlass: #262685.
+- **Versionsangabe:** Die Datei `VERSION` (Startzeile, `--version`) stand
+  seit 0.13.0 noch auf 0.12.0. Ein Test hält sie jetzt gleich mit der
+  `pyproject.toml`.
+- **Graph-Fehler vollständiger im Log** (1000 statt 300 Zeichen): Bei
+  einem 403 stand der Teil, der das fehlende Recht nennt, nicht mehr drin.
+- **PyAV begrenzt** (`av>=11,<19`): Ein frisch angelegtes venv zog PyAV
+  19, das das `metadata_errors` von faster-whisper 1.2.1 nicht mehr kennt
+  - jede Sprachnachricht scheiterte mit `TypeError: open() got an
+  unexpected keyword argument 'metadata_errors'`. Ein Test prüft den
+  Aufruf.
+- **Geschlossene Tickets:** Wird eine Sprachnachricht erst verarbeitet,
+  nachdem jemand das Ticket geschlossen hat, steht das Transkript als
+  Kommentar drin, das Ticket-Update (Betreff, Firma) entfällt mit einer
+  Logzeile - statt mit `CANT_CHANGE_CLOSED_TICKETS` abzubrechen. Anlass:
+  #262569.
+
+### Geändert
+
+- **Schleifenmails werden gelöscht statt verschoben:** Die Wache löscht
+  die abgefangene Mail über Graph; sie landet in "Gelöschte Elemente" und
+  lässt sich dort zurückholen. Der Quarantäne-Ordner
+  (`quarantine_folder`) entfällt, `--graph-check` ändert nichts mehr im
+  Postfach. Eine Mail, die beim Löschen schon weg ist (404), gilt als
+  erledigt.
+- **Postfach-Abruf seltener:** `poll_interval_seconds` 15 statt 5 - nur
+  solange eine Wache läuft. Neu `tanss_fetch_seconds` (60): TANSS holt
+  minütlich ab, nachgemessen an den Anlagezeiten der Mail-Tickets. Der
+  Start prüft, dass der Abruf zwischen 10 s und der Hälfte des
+  TANSS-Abrufs liegt. Das Graph-Kontingent (10.000 Aufrufe je 10 Minuten
+  je App und Postfach) teilt sich die Wache mit TANSS; 15 s sind 40
+  Abrufe in 10 Minuten.
+- Leistung und Schließ-Update für leere Sprachnachrichten kommen aus dem
+  neuen `closing.py`, das auch die Auto-Antworten nutzen.
+
 ## [0.13.0] - 2026-12-07
 
 ### Hinzugefügt

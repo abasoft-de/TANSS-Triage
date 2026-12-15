@@ -12,7 +12,7 @@ Beschreibung: Merkt sich in einer SQLite-Datei, welche Audio-Quellen schon
               "dup:260148" (Duplikatprüfung eines Tickets).
               Fehlversuche werden gezählt, damit eine kaputte Datei nicht
               endlos wiederholt wird.
-Letzte Änderung: 2026-11-30
+Letzte Änderung: 2026-12-10
 """
 
 import sqlite3
@@ -124,6 +124,28 @@ class State:
                 "AND substr(item_key, 1, ?) = ?",
                 (MAX_ATTEMPTS, int(time.time()) - int(min_age_seconds),
                  len(prefix), prefix)).fetchall()
+        return [row[0] for row in rows]
+
+    def mark_pending(self, item_key, ticket_id, detail=""):
+        """Merkt einen Eintrag für später vor (Zeitpunkt = jetzt)."""
+        self._write(item_key, ticket_id, "pending", detail)
+
+    def is_pending(self, item_key):
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT status FROM processed WHERE item_key = ?",
+                (str(item_key),)).fetchone()
+        return bool(row) and row[0] == "pending"
+
+    def pending_tickets(self, prefix, min_age_seconds=0):
+        """Ticket-IDs vorgemerkter Einträge, die mindestens
+        min_age_seconds alt sind - nur Schlüssel mit dem Präfix."""
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT ticket_id FROM processed WHERE status = 'pending' "
+                "AND processed_at <= ? AND substr(item_key, 1, ?) = ?",
+                (int(time.time()) - int(min_age_seconds), len(prefix),
+                 prefix)).fetchall()
         return [row[0] for row in rows]
 
     def forget(self, item_key):

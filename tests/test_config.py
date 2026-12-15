@@ -4,7 +4,7 @@ Usage: pytest tests/test_config.py
 Autor: SO, (c) abasoft GmbH 2026-09-10
 Datei: test_config.py
 Beschreibung: Prüft Laden, Defaults und Validierung der Konfiguration.
-Letzte Änderung: 2026-11-30
+Letzte Änderung: 2026-12-15
 """
 
 import os
@@ -143,7 +143,9 @@ def test_new_sections_are_read_from_toml(tmp_path):
         '[system_mails]\nsimilarity_percent = 85\nsenders = ["@x.example"]\n'
         '[graph]\ntenant_id = "t-1"\nclient_id = "c-1"\n'
         'private_key_file = "schluessel.pem"\n'
-        '[mail_loop]\nwatch_minutes = 5\nquarantine_folder = "Q"\n'
+        '[mail_loop]\nwatch_minutes = 5\npoll_interval_seconds = 20\n'
+        # altes Schlüsselwort aus der Quarantäne-Zeit: stört nicht
+        'quarantine_folder = "Q"\n'
         '[mail_assignment]\nenabled = false\n'
         'name_labels = ["Ansprechpartner"]\n',
         encoding="utf-8")
@@ -159,7 +161,8 @@ def test_new_sections_are_read_from_toml(tmp_path):
     assert os.path.isabs(cfg.graph.private_key_file)
     assert cfg.graph.private_key_file.endswith("schluessel.pem")
     assert cfg.mail_loop.watch_minutes == 5
-    assert cfg.mail_loop.quarantine_folder == "Q"
+    assert cfg.mail_loop.poll_interval_seconds == 20
+    assert not hasattr(cfg.mail_loop, "quarantine_folder")
     assert cfg.mail_assignment.enabled is False
     assert cfg.mail_assignment.name_labels == ["Ansprechpartner"]
 
@@ -179,3 +182,61 @@ def test_mail_loop_needs_graph_settings_only_to_intercept(tmp_path):
     assert "[graph] client_id fehlt" in problems
     assert "private_key_file nicht gefunden" in problems
     assert "certificate_file nicht gefunden" in problems
+
+
+def _intercepting_config(tmp_path):
+    cfg = Config()
+    cfg.tanss.username = cfg.tanss.password = "x"
+    cfg.llm.provider = "none"
+    cfg.mail_loop.intercept = True
+    cfg.graph.tenant_id = "t-1"
+    cfg.graph.client_id = "c-1"
+    cfg.graph.private_key_file = str(tmp_path / "fehlt.pem")
+    cfg.graph.certificate_file = str(tmp_path / "fehlt-auch.pem")
+    return cfg
+
+
+def test_client_secret_replaces_the_certificate(tmp_path):
+    cfg = _intercepting_config(tmp_path)
+    cfg.graph.client_secret = "geheim"
+    assert cfg.check() == []
+
+
+def test_client_secret_comes_only_from_the_environment(tmp_path,
+                                                       monkeypatch):
+    path = tmp_path / "config.toml"
+    path.write_text('[graph]\nclient_secret = "aus-der-toml"\n',
+                    encoding="utf-8")
+    monkeypatch.delenv("GRAPH_CLIENT_SECRET", raising=False)
+    cfg = load_config(config_path=str(path),
+                      env_path=str(tmp_path / "fehlt.env"))
+    assert cfg.graph.client_secret == ""
+    monkeypatch.setenv("GRAPH_CLIENT_SECRET", "aus-der-env")
+    cfg = load_config(config_path=str(path),
+                      env_path=str(tmp_path / "fehlt.env"))
+    assert cfg.graph.client_secret == "aus-der-env"
+
+
+def test_mailbox_poll_must_beat_the_tanss_fetch(tmp_path):
+    cfg = _intercepting_config(tmp_path)
+    cfg.graph.client_secret = "geheim"
+    assert cfg.mail_loop.poll_interval_seconds == 15
+    assert cfg.mail_loop.tanss_fetch_seconds == 60
+    cfg.mail_loop.poll_interval_seconds = 5
+    assert "mindestens 10" in "\n".join(cfg.check())
+    cfg.mail_loop.poll_interval_seconds = 45
+    assert "höchstens die Hälfte" in "\n".join(cfg.check())
+    cfg.mail_loop.tanss_fetch_seconds = 360
+    assert cfg.check() == []
+
+
+def test_version_file_matches_pyproject():
+    """Die Startzeile liest VERSION, pip die pyproject.toml - beide müssen
+    gleich lauten (0.13.0 und 0.13.1 meldeten sich noch als 0.12.0)."""
+    import re
+    base = _find_base_dir({})
+    with open(os.path.join(base, "VERSION"), encoding="utf-8") as handle:
+        version = handle.read().strip()
+    with open(os.path.join(base, "pyproject.toml"), encoding="utf-8") as handle:
+        declared = re.search(r'(?m)^version = "([^"]+)"', handle.read()).group(1)
+    assert version == declared

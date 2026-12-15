@@ -358,6 +358,35 @@ Leistung an und setzt das Ticket auf erledigt (`[empty_voicemail]`).
 - Scheitert die Leistung oder das Schließen, bleibt das Ticket offen und
   das Log sagt warum.
 
+## Automatische Antworten schließen
+
+Schreibt jemand an eine Praxis, antwortet deren Postfach oft automatisch -
+mit Informationen für Patienten ("Rezepte werden innerhalb eines Tages auf
+der Versichertenkarte gespeichert"), einer Abwesenheitsnotiz oder "Ihre
+Mail ist eingegangen". Landet die Antwort bei support@, wird sie ein
+eigenes Ticket, das bisher von Hand geschlossen wurde ("Automatische
+Rückantwort"). TANSS-Triage erledigt das selbst (`[auto_reply]`):
+
+- **Erkennen:** am Header (`Auto-Submitted: auto-replied`, `X-Autoreply`,
+  `Precedence: auto_reply` oder `junk`) - oder, wenn die Antwort keinen setzt (so
+  #262095), am Urteil der Mail-Triage: Art "autoantwort".
+- **Nur Antworten an Menschen:** Meldungen von Geräten und Programmen
+  (Backup, Sensorwerte, Monitoring, `auto-generated`), Systemabsender,
+  Unzustellbarkeitsmeldungen (MAILER-DAEMON, "Undelivered", "Unzustellbar")
+  und Mails eigener Absender bleiben offen.
+- **Die Schleifen-Wache geht vor:** Das Ticket wird nur vorgemerkt (im
+  State, übersteht einen Neustart) und erst nach `delay_minutes` (15)
+  geschlossen. Beobachtet die Wache es dann noch, wartet das Schließen;
+  gehört es zu einer Schleife (oder ist deren Originalticket), wurde es
+  zusammengeführt, schon bearbeitet oder jemand anderem zugewiesen,
+  bleibt es.
+- **Schließen** wie bei leeren Sprachnachrichten: Leistung Typ 55,
+  0 Minuten, intern, Text "Automatische Rückantwort - automatisch
+  geschlossen.", Status erledigt, Zuweisung an den API-Benutzer; ohne
+  Firma gehen Ticket und Leistung an ABASTU.
+- Scheitert die Leistung, gibt es bis zu zwei weitere Versuche; scheitert
+  nur das Schließen, bleibt es dabei (die Leistung steht schon).
+
 ## Gleichartige Systemmails bündeln
 
 Monitoring-, Backup- und Gerätemeldungen erzeugen je Mail ein Ticket.
@@ -409,12 +438,14 @@ Graph-Zugang - unterbricht die Schleife:
    Systemmail-Prüfung.
 2. **Abfangen** (nur mit `intercept = true` und `[graph]`): Solange eine
    Wache läuft, liest das Programm das Postfach
-   alle `poll_interval_seconds` über Microsoft Graph. Eine Mail des
-   bewachten Absenders wird in den Ordner `quarantine_folder` verschoben
-   (er wird angelegt, wenn er fehlt), wenn sie eine automatische Antwort
-   ist: Sie trägt einen Auto-Antwort-Header (`Auto-Submitted:
+   alle `poll_interval_seconds` (15) über Microsoft Graph - höchstens halb
+   so lang wie der Abruf von TANSS (`tanss_fetch_seconds`, 60: TANSS holt
+   minütlich ab, nachgemessen an den Anlagezeiten der Mail-Tickets).
+   Ohne laufende Wache fragt es Graph gar nicht. Eine Mail des bewachten
+   Absenders wird gelöscht - sie landet in "Gelöschte Elemente" und lässt
+   sich von dort zurückholen -, wenn sie eine automatische Antwort ist: Sie trägt einen Auto-Antwort-Header (`Auto-Submitted:
    auto-replied`, `X-Autoreply`, `X-Autorespond`, `Precedence:
-   auto_reply`) - oder, bei
+   auto_reply` oder `junk`) - oder, bei
    Autorespondern ohne Header, Betreff und Text gleichen der Schleifenmail
    zu `similarity_percent`. Zeitstempel in Betreff und Text stören den
    Vergleich nicht. Alles andere von diesem Absender bleibt liegen, auch
@@ -424,7 +455,7 @@ Graph-Zugang - unterbricht die Schleife:
    ins Originalticket zusammengeführt; dort steht ein interner Kommentar
    "Mailschleife erkannt" mit Absender, zusammengeführten Tickets und den
    abgefangenen Mails (Zeit, Betreff). Der Inhalt der abgefangenen Mails
-   bleibt im Quarantäne-Ordner. Originalticket ist das Ticket, auf dessen
+   liegt unter "Gelöschte Elemente" des Postfachs. Originalticket ist das Ticket, auf dessen
    Mail die erste Schleifenmail antwortete:
    - über ihr `In-Reply-To`, wenn die Mail in der Datenbank steht;
    - sonst das Ticket, aus dem TANSS bis 15 Minuten vorher an eine der
@@ -433,7 +464,37 @@ Graph-Zugang - unterbricht die Schleife:
      Die Message-ID ausgehender Mails speichert TANSS nicht, Empfänger und
      Versandzeit schon (`mails_receivers`);
    - sonst das Ticket, das derselbe Absender kurz vorher ausgelöst hat;
+   - sonst das Originalticket der letzten Schleife desselben Absenders,
+     wenn sie höchstens `resume_hours` (6) zurückliegt - die Schleife
+     lebt wieder auf. So am 11.12.2026: Der Mailserver einer Praxis hielt
+     eine Auto-Antwort 19 Minuten zurück, die Wache war ausgelaufen, und
+     ohne diese Regel entstand ein zweites Sammelticket. Das Programm
+     merkt sich das Originalticket im Zustand, auch über einen Neustart.
+     Der Hinweis-Kommentar nennt die Fortsetzung. Nimmt das alte Ticket
+     nichts an (TANSS lehnt das Zusammenführen ab, etwa weil es
+     geschlossen ist), gibt die Wache die Fortsetzung auf, sucht nach den
+     übrigen Regeln neu und vergisst den Vermerk; der Kommentar nennt das
+     alte Ticket;
    - sonst das erste Schleifenticket.
+
+**Vorbeugend löschen** (`prevent = true`, nur mit `intercept`): Dann
+fragt die Wache das Postfach ständig ab, nicht nur während einer Wache,
+und löscht jede automatische Antwort auf eine Mail von TANSS, bevor TANSS
+sie abholt. Erkannt wird sie am Auto-Antwort-Header und am `In-Reply-To`
+mit der Domäne der TANSS-Message-IDs (`tanss_message_domain`, sonst der
+Host der `base_url`). Liegen bleiben Antworten mit Ticketnummer im Betreff
+(TANSS hängt sie ans Ticket, eine Schleife entsteht nicht), Antworten an
+Absender, denen aus TANSS in den 15 Minuten davor jemand geschrieben hat
+(die Abwesenheitsnotiz soll die Kollegin sehen), selbst erzeugte
+Meldungen und die ausgenommenen Absender. In den 60 Tagen bis zum
+14.12.2026 hätte das 406 Mails getroffen, aus denen 42 Tickets bei 11
+Absendern entstanden - jede galt nur einer Eingangsbestätigung. Eine
+Schleife endet damit nach der ersten Runde: Die erste Auto-Antwort auf
+die Mail des Kunden erzeugt noch ein Ticket, die Antwort auf dessen
+Bestätigung nicht mehr. Etwa jede achte Mail holt TANSS schneller ab
+(Abruf minütlich, die Wache alle 15 s); die übernehmen Wache und
+Auto-Antwort-Erledigung. `--graph-check` markiert die Kandidaten der
+letzten 24 Stunden mit `[weg]`.
 
 **Ohne Graph** (`intercept = false`, Voreinstellung) erkennt die Wache die
 Schleife und führt jedes Schleifenticket zusammen, sobald es da ist; sie
@@ -445,6 +506,13 @@ Tickets aus Auto-Antworten (`Auto-Submitted: auto-replied`, `X-Autoreply`
 ...) lässt die Duplikatprüfung aus, solange die Wache läuft: Ein Hinweis
 "pot. Duplikat" wanderte sonst beim Zusammenführen mit ins Originalticket.
 
+Graph-Kontingent: Microsoft drosselt ab 10.000 Aufrufen in 10 Minuten je
+App und Postfach (und bei mehr als vier gleichzeitigen) mit HTTP 429 und
+`Retry-After` - eine vorübergehende Bremse, keine Sperre. Die Wache teilt
+sich das Kontingent mit TANSS (gleiche App-Registrierung); bei 15 s sind
+es 40 Abrufe in 10 Minuten - ohne `prevent` nur, solange eine Wache
+läuft, mit `prevent` ständig.
+
 Wettlauf: TANSS holt das Postfach minütlich ab, die Auto-Antwort kommt
 Sekunden nach der Bestätigung. Liegt die Erkennung ungünstig zum Abholtakt,
 holt TANSS eine Antwort mehr ab; das zusätzliche Ticket wird dann
@@ -453,7 +521,30 @@ die Wache nach `watch_minutes` leer aus.
 
 ### Graph-Zugang einrichten
 
-Die Wache meldet sich als Anwendung mit Zertifikat an (kein Client-Secret).
+Die Wache meldet sich als Anwendung an - mit Client-Secret oder mit
+Zertifikat.
+
+**Mit Client-Secret** (die App-Registrierung, die auch TANSS nutzt):
+
+1. In die `.env` auf dem Server eintragen - die Werte gibt die
+   App-Registrierung im Entra Admin Center her:
+
+   ```bash
+   GRAPH_TENANT_ID=...      # "Verzeichnis-ID (Mandant)" bzw. Tenant
+   GRAPH_CLIENT_ID=...      # "Anwendungs-ID (Client)"
+   GRAPH_CLIENT_SECRET=...  # der WERT des Geheimnisses, nicht die Geheimnis-ID
+   ```
+
+   Das Secret gehört nur in die `.env` (`chmod 600`), nie in die
+   `config.toml`. Es läuft ab (Ablaufdatum in der App-Registrierung) und
+   muss dann in TANSS und hier erneuert werden.
+2. Die Anwendung braucht die Anwendungsberechtigung `Mail.ReadWrite`
+   (lesen und löschen; ein Recht "Mail.Write" gibt es in Graph nicht) mit
+   Administratoreinwilligung, am besten auf das eine Postfach beschränkt
+   (siehe Schritt 4 unten).
+3. Weiter mit Schritt 5 unten.
+
+**Mit Zertifikat** (ohne `GRAPH_CLIENT_SECRET`):
 
 1. Schlüsselpaar auf dem TANSS-Server erzeugen, im Projektverzeichnis:
 
@@ -474,11 +565,10 @@ Die Wache meldet sich als Anwendung mit Zertifikat an (kein Client-Secret).
    (`New-ApplicationAccessPolicy -AccessRight RestrictAccess ...`) oder mit
    RBAC for Applications.
 5. In der `config.toml` `[graph]` ausfüllen (Mandanten-ID, Anwendungs-ID,
-   Postfach) und prüfen:
+   Postfach - oder Mandant und Anwendung über die `.env`) und prüfen:
 
    ```bash
-   python -m tanss_triage --graph-check --dry-run   # anmelden, Postfach lesen
-   python -m tanss_triage --graph-check             # legt den Quarantäne-Ordner an
+   python -m tanss_triage --graph-check   # anmelden, Postfach lesen; ändert nichts
    ```
 
 6. `[mail_loop] intercept = true` setzen und den Dienst neu starten.

@@ -8,7 +8,7 @@ Beschreibung: Konfiguration von TANSS-Triage. Secrets kommen aus der .env
               werden relativ zum Projektstamm gesucht, damit ein systemd-Dienst
               und ein manueller Aufruf dieselben Werte sehen. check() liefert
               Klartextfehler statt Ausnahmen beim Laden.
-Letzte Änderung: 2026-12-07
+Letzte Änderung: 2026-12-14
 """
 
 import os
@@ -210,6 +210,33 @@ class EmptyVoicemailConfig:
 
 
 @dataclass
+class AutoReplyConfig:
+    # Automatische Antworten, die an Menschen gerichtet sind (Praxis-Info
+    # für Patienten, Abwesenheitsnotiz) und ein eigenes Ticket erzeugt
+    # haben, werden mit einer Leistung geschlossen und dem Programm
+    # zugewiesen. Meldungen von Geräten und Programmen (Backup, Sensoren)
+    # und Unzustellbarkeitsmeldungen bleiben offen.
+    enabled: bool = True
+    # Erst nach dieser Wartezeit - die Schleifen-Wache geht vor (sie
+    # beobachtet 10 Minuten, [mail_loop] watch_minutes). Gehört das Ticket
+    # dann zu einer Schleife oder wurde es zusammengeführt, bleibt es.
+    delay_minutes: int = 15
+    # leistungen_typ.ID (55 = "01 EVA Anwenderfragen"), Dauer in Minuten,
+    # abrechnungstyp.ID (1 = Arbeitszeit) - wie bei leeren
+    # Sprachnachrichten.
+    support_type_id: int = 55
+    duration_minutes: int = 0
+    accounting_type_id: int = 1
+    internal: bool = True
+    text: str = "Automatische Rückantwort - automatisch geschlossen."
+    done_status_id: int = 1000
+    open_status_ids: list = field(default_factory=lambda: [1, 2])
+    # Firma für Ticket und Leistung, wenn das Ticket keiner gehört.
+    fallback_company_id: int = 100000
+    assign_to_self: bool = True
+
+
+@dataclass
 class SystemMailsConfig:
     # Gleichartige Systemmails (Monitoring, Backup, Gerätemeldungen) werden
     # ins schon offene Ticket derselben Art zusammengeführt
@@ -234,11 +261,13 @@ class SystemMailsConfig:
 
 @dataclass
 class GraphConfig:
-    # Microsoft Graph für die Schleifen-Wache: Anmeldung als Anwendung mit
-    # Zertifikat (kein Client-Secret). Die PEM-Dateien liegen relativ zum
+    # Microsoft Graph für die Schleifen-Wache: Anmeldung als Anwendung -
+    # mit Client-Secret (nur aus der .env: GRAPH_CLIENT_SECRET) oder, ohne
+    # Secret, mit Zertifikat. Die PEM-Dateien liegen relativ zum
     # Projektstamm; der private Schlüssel gehört nur dem Dienstkonto.
     tenant_id: str = ""
     client_id: str = ""
+    client_secret: str = ""
     private_key_file: str = "graph-key.pem"
     certificate_file: str = "graph-cert.pem"
     mailbox: str = "tanss@abasoft.de"
@@ -252,16 +281,33 @@ class MailLoopConfig:
     # zusammenführen - das geht allein über die TANSS-Datenbank.
     enabled: bool = True
     # Zusätzlich die nächste automatische Antwort vor TANSS aus dem
-    # Postfach nehmen, damit die Schleife endet. Braucht [graph].
+    # Postfach löschen (sie landet in "Gelöschte Elemente"), damit die
+    # Schleife endet. Braucht [graph].
     intercept: bool = False
-    # Ordner, den TANSS abholt (bekannter Name wie "inbox" oder Ordner-ID),
-    # und der Quarantäne-Ordner (wird angelegt, wenn er fehlt).
+    # Vorbeugend löschen (nur mit intercept): Das Postfach wird ständig
+    # abgefragt, nicht nur während einer Wache. Gelöscht wird jede
+    # automatische Antwort auf eine Mail von TANSS (In-Reply-To aus
+    # tanss_message_domain) ohne Ticketnummer im Betreff - es sei denn, aus
+    # TANSS hat in den 15 Minuten davor jemand an den Absender geschrieben.
+    # Solche Antworten gelten der Eingangsbestätigung und würden nur ein
+    # neues Ticket samt Bestätigung erzeugen - den Beginn einer Schleife.
+    prevent: bool = False
+    # Domäne der Message-IDs, die TANSS vergibt; leer = Host der
+    # [tanss] base_url.
+    tanss_message_domain: str = ""
+    # Ordner, den TANSS abholt (bekannter Name wie "inbox" oder Ordner-ID).
     folder: str = "inbox"
-    quarantine_folder: str = "TANSS-Triage Quarantäne"
-    # Takt der Erkennung in der TANSS-Datenbank und - solange eine Wache
-    # läuft - des Postfach-Abrufs.
+    # Takt der Erkennung in der TANSS-Datenbank und - nur solange eine
+    # Wache läuft - des Postfach-Abrufs über Graph. Der muss höchstens halb
+    # so lang sein wie der Abruf von TANSS (tanss_fetch_seconds; TANSS holt
+    # minütlich ab, nachgemessen an den Anlagezeiten der Mail-Tickets),
+    # sonst holt TANSS die Schleifenmail zuerst. Das Graph-Kontingent
+    # (10.000 Aufrufe je 10 Minuten je App und Postfach, geteilt mit TANSS,
+    # gleiche App-Registrierung) reicht dafür bei weitem: alle 15 s sind
+    # es 40 Abrufe in 10 Minuten.
     detect_interval_seconds: int = 15
-    poll_interval_seconds: int = 5
+    poll_interval_seconds: int = 15
+    tanss_fetch_seconds: int = 60
     # Dauer einer Wache; jeder Fang verlängert sie um diese Zeit.
     watch_minutes: int = 10
     # Mails ohne Auto-Antwort-Header werden nur abgefangen, wenn Betreff
@@ -274,6 +320,13 @@ class MailLoopConfig:
         "mailer-daemon@", "postmaster@"])
     # Schleifentickets ins Originalticket zusammenführen.
     merge: bool = True
+    # So lange nach dem Ende einer Wache gilt ihr Originalticket weiter:
+    # Meldet sich derselbe Absender in dieser Zeit wieder mit einer
+    # automatischen Antwort, die sich keinem anderen Ticket zuordnen lässt
+    # (etwa eine Antwort, die sein Mailserver zurückgehalten hat), setzt
+    # das die alte Schleife fort - zusammengeführt wird ins alte
+    # Originalticket statt in ein neues Sammelticket. 0 = aus.
+    resume_hours: int = 6
 
 
 @dataclass
@@ -349,6 +402,7 @@ class Config:
         default_factory=MailAssignmentConfig)
     empty_voicemail: EmptyVoicemailConfig = field(
         default_factory=EmptyVoicemailConfig)
+    auto_reply: AutoReplyConfig = field(default_factory=AutoReplyConfig)
     system_mails: SystemMailsConfig = field(default_factory=SystemMailsConfig)
     graph: GraphConfig = field(default_factory=GraphConfig)
     mail_loop: MailLoopConfig = field(default_factory=MailLoopConfig)
@@ -382,12 +436,25 @@ class Config:
         if self.polling.interval_seconds < 5:
             problems.append("[polling] interval_seconds muss mindestens 5 "
                             "sein, nicht %r." % self.polling.interval_seconds)
+        if (self.mail_loop.enabled and self.mail_loop.prevent
+                and not self.mail_loop.intercept):
+            problems.append("[mail_loop] prevent = true braucht intercept = "
+                            "true (und [graph]).")
         if self.mail_loop.enabled and self.mail_loop.intercept:
             problems.extend(self.graph_problems())
-            if self.mail_loop.poll_interval_seconds < 2:
+            poll = self.mail_loop.poll_interval_seconds
+            fetch = self.mail_loop.tanss_fetch_seconds
+            if poll < 10:
                 problems.append("[mail_loop] poll_interval_seconds muss "
-                                "mindestens 2 sein, nicht %r."
-                                % self.mail_loop.poll_interval_seconds)
+                                "mindestens 10 sein, nicht %r - das "
+                                "Graph-Kontingent teilt sich die Wache mit "
+                                "TANSS." % poll)
+            elif poll * 2 > fetch:
+                problems.append("[mail_loop] poll_interval_seconds (%r) muss "
+                                "höchstens die Hälfte des TANSS-Abrufs "
+                                "(tanss_fetch_seconds = %r) sein, sonst holt "
+                                "TANSS die Schleifenmail zuerst."
+                                % (poll, fetch))
         return problems
 
     def graph_problems(self):
@@ -397,10 +464,14 @@ class Config:
             if not getattr(self.graph, name):
                 problems.append("[graph] %s fehlt - nötig für die "
                                 "Mailschleifen-Wache." % name)
+        if self.graph.client_secret:
+            return problems
+        # Ohne Secret: Anmeldung mit Zertifikat.
         for name in ("private_key_file", "certificate_file"):
             path = getattr(self.graph, name)
             if not path or not os.path.isfile(path):
-                problems.append("[graph] %s nicht gefunden: %r"
+                problems.append("[graph] %s nicht gefunden: %r (oder "
+                                "GRAPH_CLIENT_SECRET in der .env setzen)"
                                 % (name, path))
         return problems
 
@@ -446,6 +517,7 @@ def load_config(config_path=None, env_path=None):
     _fill(cfg.mail_triage, raw.get("mail_triage"))
     _fill(cfg.mail_assignment, raw.get("mail_assignment"))
     _fill(cfg.empty_voicemail, raw.get("empty_voicemail"))
+    _fill(cfg.auto_reply, raw.get("auto_reply"))
     _fill(cfg.system_mails, raw.get("system_mails"))
     _fill(cfg.graph, raw.get("graph"))
     _fill(cfg.mail_loop, raw.get("mail_loop"))
@@ -485,5 +557,7 @@ def load_config(config_path=None, env_path=None):
                                          cfg.graph.tenant_id)
     cfg.graph.client_id = os.environ.get("GRAPH_CLIENT_ID",
                                          cfg.graph.client_id)
+    # Das Secret nur aus der Umgebung - nie aus der config.toml.
+    cfg.graph.client_secret = os.environ.get("GRAPH_CLIENT_SECRET", "")
 
     return cfg

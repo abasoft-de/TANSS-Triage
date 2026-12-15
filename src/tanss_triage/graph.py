@@ -5,15 +5,16 @@ Autor: SO, (c) abasoft GmbH 2026-11-30
 Datei: graph.py
 Beschreibung: Schlanker Client für Microsoft Graph - nur das, was die
               Schleifen-Wache braucht: die neuesten Mails eines Ordners
-              lesen, einen Ordner finden bzw. anlegen und eine Mail
-              verschieben. Angemeldet wird als Anwendung
-              (Client-Credentials) mit Zertifikat statt Client-Secret: der
-              private Schlüssel liegt als PEM-Datei auf dem Server, das
-              Zertifikat (öffentlicher Teil) ist in der App-Registrierung
-              hinterlegt. Die Anwendung braucht das Recht Mail.ReadWrite
-              und sollte in Exchange Online auf das eine Postfach
-              beschränkt sein (siehe README).
-Letzte Änderung: 2026-11-30
+              lesen und eine Mail löschen (sie landet in "Gelöschte
+              Elemente"). Angemeldet wird als Anwendung
+              (Client-Credentials) - mit Client-Secret (GRAPH_CLIENT_SECRET
+              in der .env) oder, ohne Secret, mit Zertifikat: der private
+              Schlüssel liegt als PEM-Datei auf dem Server, das Zertifikat
+              (öffentlicher Teil) ist in der App-Registrierung hinterlegt.
+              Die Anwendung braucht das Recht Mail.ReadWrite und sollte in
+              Exchange Online auf das eine Postfach beschränkt sein (siehe
+              README).
+Letzte Änderung: 2026-12-15
 """
 
 import logging
@@ -106,6 +107,11 @@ class GraphClient:
         except ImportError as error:
             raise GraphError("Das Paket msal fehlt - \"pip install .\" im "
                              "Projektverzeichnis holt es nach.") from error
+        if self.cfg.client_secret:
+            return msal.ConfidentialClientApplication(
+                self.cfg.client_id,
+                authority=AUTHORITY % self.cfg.tenant_id,
+                client_credential=self.cfg.client_secret)
         try:
             with open(self.cfg.private_key_file, "rb") as handle:
                 private_key = handle.read().decode("ascii")
@@ -154,7 +160,7 @@ class GraphClient:
         if response.status_code >= 400:
             raise GraphError("%s %s -> HTTP %d: %s"
                              % (method, path, response.status_code,
-                                response.text[:300]),
+                                response.text[:1000]),
                              status=response.status_code)
         return response.json() if response.content else {}
 
@@ -177,29 +183,8 @@ class GraphClient:
             headers={"Prefer": 'outlook.body-content-type="text"'})
         return [simplify_message(raw) for raw in payload.get("value") or []]
 
-    def find_folder(self, name):
-        """ID des Ordners mit diesem Anzeigenamen (oberste Ebene); "" wenn
-        es ihn nicht gibt."""
-        payload = self._request(
-            "GET", "/mailFolders",
-            params={"$filter": "displayName eq '%s'"
-                               % name.replace("'", "''"),
-                    "$top": 1, "$select": "id,displayName"})
-        folders = payload.get("value") or []
-        return folders[0].get("id") or "" if folders else ""
-
-    def ensure_folder(self, name):
-        """ID des Ordners; legt ihn an, wenn er fehlt."""
-        folder_id = self.find_folder(name)
-        if folder_id:
-            return folder_id
-        created = self._request("POST", "/mailFolders",
-                                json_body={"displayName": name})
-        LOG.info("Postfach-Ordner \"%s\" angelegt.", name)
-        return created.get("id") or ""
-
-    def move_message(self, message_id, folder_id):
-        """Verschiebt eine Mail in einen anderen Ordner."""
+    def delete_message(self, message_id):
+        """Löscht eine Mail. Graph legt sie dabei in "Gelöschte Elemente"
+        - von dort lässt sie sich zurückholen, TANSS holt sie nicht ab."""
         return self._request(
-            "POST", "/messages/%s/move" % quote(message_id, safe=""),
-            json_body={"destinationId": folder_id})
+            "DELETE", "/messages/%s" % quote(message_id, safe=""))

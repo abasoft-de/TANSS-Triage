@@ -8,7 +8,7 @@ Beschreibung: Prüft den Textvergleich für Schleifen- und Systemmails:
               Ereignistyp muss unter der Schwelle bleiben, Banner und
               zitierter Verlauf zählen nicht mit, ebenso wenig MIME-Reste
               und base64-Anhänge im Mailtext.
-Letzte Änderung: 2026-12-02
+Letzte Änderung: 2026-12-15
 """
 
 import base64
@@ -102,3 +102,29 @@ def test_sender_patterns():
     assert sender_matches("KUBEZ@Tele-X.abasoft-gmbh.de", ["@tele-x."])
     assert not sender_matches("praxis@example.org", ["@tele-x.", ""])
     assert not sender_matches(None, ["x"])
+
+
+# Auto-Antwort einer Praxis (15.12.2026): TANSS speicherte sie ohne
+# Zeichensatz mit "?" statt Umlaut, Graph liefert sie richtig.
+PRAXIS_REPLY = (
+    "WARNUNG: EXTERNE NACHRICHT - Bitte seien Sie vorsichtig beim Öffnen "
+    "von Links oder Anhängen, da die Inhalte ein Sicherheitsrisiko "
+    "darstellen können!\n\nSehr geehrte Damen und Herren,\n\nVielen Dank "
+    "für Ihre Nachricht,\nWir haben Ihr Anliegen erhalten und kümmern uns "
+    "so schnell wie möglich darum. Aufgrund des täglichen "
+    "Patientenaufkommens kann die Bearbeitung in Einzelfällen etwas Zeit "
+    "in Anspruch nehmen.\n\nBitte sehen Sie in der Zwischenzeit von "
+    "mehrfachen Anfragen zum selben Thema ab - wir melden und zuverlässig "
+    "bei Ihnen zurück.\n\nIn dringenden medizinischen Fällen wenden Sie "
+    "sich bitte telefonisch an uns oder - außerhalb unserer Sprechzeiten - "
+    "an den ärztlichen Bereitschaftsdienst unter 116 117 bzw. im Notfall "
+    "an die 112.\n\nVielen Dank für Ihr Verständnis.\nIhre Urologische "
+    "Praxis Dr. Mseddi\n")
+
+
+def test_umlauts_lost_in_tanss_still_match_the_mailbox_copy():
+    stored = "".join("?" if ord(char) > 127 else char
+                     for char in PRAXIS_REPLY)
+    assert "?ffnen" in stored
+    assert is_similar(PRAXIS_REPLY, stored, 90)
+    assert is_similar("Grüße aus Köln", "Gr??e aus K?ln", 100)

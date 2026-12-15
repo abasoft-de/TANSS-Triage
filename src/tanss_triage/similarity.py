@@ -15,7 +15,7 @@ Beschreibung: Vergleicht zwei Mailtexte darauf, ob sie "dieselbe Mail noch
               Verglichen wird wortweise; das ist bei Texten
               von einigen tausend Zeichen schnell genug und unempfindlich
               gegen Umbrüche.
-Letzte Änderung: 2026-11-30
+Letzte Änderung: 2026-12-15
 """
 
 import difflib
@@ -39,13 +39,20 @@ NUMBERS = re.compile(
     r"(?![A-Za-z0-9])")
 # Ab dieser Länge zählt ein Betreff als Anfang eines längeren.
 MIN_PREFIX_CHARS = 20
+# Nicht-ASCII-Zeichen und "?": TANSS speichert Mails ohne
+# Zeichensatz-Angabe mit "?" statt Umlaut ("?ffnen"), Graph liefert
+# dieselbe Mail richtig ("Öffnen"). Beides wird zu einem "?", sonst
+# gliche die Mail im Postfach ihrer Kopie in TANSS nicht mehr.
+NON_ASCII = re.compile(r"(?:[^\x00-\x7f]|\?)+")
 
 
 def normalize_for_compare(text, limit=COMPARE_LIMIT):
-    """Text für den Vergleich: ohne Banner, Zitat, Zahlen und Leerraum."""
+    """Text für den Vergleich: ohne Banner, Zitat, Zahlen und Leerraum;
+    Umlaute und andere Nicht-ASCII-Zeichen als "?"."""
     text = clean_mail_text((text or "")[:RAW_LIMIT])
     text = clip_text(text, 10 ** 7)
     text = NUMBERS.sub("#", text)
+    text = NON_ASCII.sub("?", text)
     return " ".join(text.split()).casefold()[:limit]
 
 

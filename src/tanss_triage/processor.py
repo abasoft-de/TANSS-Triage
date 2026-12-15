@@ -18,7 +18,7 @@ Beschreibung: Verarbeitet ein einzelnes Ticket: Audio-Anhänge finden,
               Leere Sprachnachrichten (aufgelegt, nur Piepton) unter einer
               einstellbaren Länge werden mit einer Leistung geschlossen
               und dem Programm selbst zugewiesen.
-Letzte Änderung: 2026-12-07
+Letzte Änderung: 2026-12-14
 """
 
 import logging
@@ -31,7 +31,8 @@ from dataclasses import dataclass
 
 from . import __version__
 from .assigner import Assignment, decide_assignment
-from .tanss_client import apply_ticket_update
+from .closing import closing_update, support_for
+from .tanss_client import apply_ticket_update, is_closed_ticket_error
 from .triage import EMPTY_TRANSCRIPT_SUBJECT, run_triage, shorten_subject
 
 LOG = logging.getLogger("tanss_triage.processor")
@@ -400,8 +401,18 @@ class Processor:
 
     def _apply_update(self, ticket_id, update, notes):
         """Schreibt das Ticket-Update (tolerant gegen die falschen 400er
-        von TANSS, siehe tanss_client.apply_ticket_update)."""
-        apply_ticket_update(self.client, ticket_id, update)
+        von TANSS, siehe tanss_client.apply_ticket_update). Ist das Ticket
+        inzwischen geschlossen, lehnt TANSS jede Änderung ab - das
+        Transkript steht dann schon als Kommentar drin, das Update entfällt."""
+        try:
+            apply_ticket_update(self.client, ticket_id, update)
+        except Exception as error:
+            if not is_closed_ticket_error(error):
+                raise
+            LOG.info("Ticket %d ist schon geschlossen - Transkript als "
+                     "Kommentar ergänzt, Update entfällt (%s).", ticket_id,
+                     ", ".join(notes))
+            return
         LOG.info("Ticket %d aktualisiert (%s).", ticket_id, ", ".join(notes))
 
     def _is_empty_voicemail(self, ticket, starface_mail, sources, transcripts,
@@ -492,19 +503,6 @@ class Processor:
             text = settings.text % seconds
         except (TypeError, ValueError):
             text = settings.text
-        support = {
-            "ticketId": ticket_id,
-            "date": int(time.time()),
-            "duration": int(settings.duration_minutes),
-            "typeId": int(settings.support_type_id),
-            "accountingTypeId": int(settings.accounting_type_id),
-            "internal": bool(settings.internal),
-            "text": text,
-            "location": "OFFICE",
-            "companyId": company_id,
-            "linkTypeId": LINK_TYPE_COMPANY,
-            "linkId": company_id,
-        }
         if self.cfg.dry_run:
             LOG.info("[dry-run] Ticket %d: leere Sprachnachricht (%d s) "
                      "würde mit Leistung \"%s\" geschlossen.", ticket_id,
@@ -512,8 +510,8 @@ class Processor:
             return
         try:
             employee_id = self.client.current_employee_id()
-            support["employeeId"] = employee_id
-            self.client.create_support(support)
+            self.client.create_support(support_for(
+                settings, ticket_id, company_id, text, employee_id))
         except Exception as error:
             retry = self.state.mark_failed(close_key(ticket_id), ticket_id,
                                            str(error))
@@ -522,15 +520,10 @@ class Processor:
                         "offen%s: %s", ticket_id,
                         "" if retry else " (endgültig aufgegeben)", error)
             return
-        closing = dict(update or ticket)
-        closing["statusId"] = int(settings.done_status_id)
-        if not closing.get("companyId"):
-            closing["companyId"] = company_id
         # Zuweisung an das Programm selbst (den API-Benutzer); eine schon
         # vergebene bleibt.
-        if (settings.assign_to_self and employee_id
-                and not closing.get("assignedToEmployeeId")):
-            closing["assignedToEmployeeId"] = int(employee_id)
+        closing = closing_update(settings, update or ticket, company_id,
+                                 employee_id)
         try:
             apply_ticket_update(self.client, ticket_id, closing)
         except Exception as error:

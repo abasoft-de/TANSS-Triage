@@ -16,7 +16,7 @@ Beschreibung: Bündelt gleichartige Systemmails. Monitoring-, Backup- und
               Hier liegt außerdem die Einordnung einer Mail anhand ihrer
               Header (automatische Antwort, automatisch erzeugt), die auch
               Mail-Triage und Schleifen-Wache nutzen.
-Letzte Änderung: 2026-11-30
+Letzte Änderung: 2026-12-15
 """
 
 import logging
@@ -63,7 +63,11 @@ def is_auto_reply(headers):
         value = _header(headers, name)
         if value and value != "no":
             return True
-    return _header(headers, "precedence") == "auto_reply"
+    # "junk" setzen klassische Autoresponder (RFC 3834 zählt es zu den
+    # Mails, auf die niemand antworten soll). In den 30 Tagen bis zum
+    # 15.12.2026 trugen es 16 eingehende Mails - alle Auto-Antworten von
+    # Praxen. "bulk" und "list" bleiben draußen: Newsletter, Ticketsysteme.
+    return _header(headers, "precedence") in ("auto_reply", "junk")
 
 
 def is_automatic(headers):

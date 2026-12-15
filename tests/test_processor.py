@@ -7,7 +7,7 @@ Beschreibung: Prüft die Hilfsfunktionen des Prozessors (Audio-Filter,
               Starface-Erkennung, Anrufer-Extraktion, Überschreib-Schutz)
               und den Gesamtablauf mit gemocktem TANSS-Client, Whisper
               und LLM.
-Letzte Änderung: 2026-11-30
+Letzte Änderung: 2026-12-14
 """
 
 import logging
@@ -573,6 +573,30 @@ def test_lost_update_still_raises(tmp_path):
     processor = _processor(_config(tmp_path), client, llm=FakeLlm())
     with pytest.raises(TanssApiError):
         processor.process_ticket(4711)
+
+
+class _ClosedTicketClient(FakeClient):
+    """Das Ticket wurde geschlossen, bevor die Sprachnachricht dran war."""
+
+    def update_ticket(self, ticket_id, ticket):
+        self.updates.append((ticket_id, ticket))
+        raise TanssApiError(
+            'PUT /api/v1/tickets/%d -> HTTP 403: {"error":{"text":'
+            '"CANT_CHANGE_CLOSED_TICKETS"}}' % ticket_id, status=403)
+
+
+def test_closed_ticket_keeps_the_transcript_and_skips_the_update(
+        tmp_path, caplog):
+    """Wie #262569: PyAV-Fehler, beim Nachholen war das Ticket zu."""
+    client = _ClosedTicketClient(AUDIO_DOCUMENTS, STARFACE_HISTORY,
+                                 dict(STARFACE_TICKET),
+                                 identify=IDENTIFY_EMPLOYEE)
+    processor = _processor(_config(tmp_path), client, llm=FakeLlm())
+    with caplog.at_level(logging.INFO, logger="tanss_triage.processor"):
+        processor.process_ticket(4711)              # darf nicht fliegen
+    assert len(client.comments) == 1
+    assert any("schon geschlossen" in record.message
+               for record in caplog.records)
 
 
 def test_ticket_url_carries_company():

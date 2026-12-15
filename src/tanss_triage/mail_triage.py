@@ -25,7 +25,11 @@ Beschreibung: Gibt Tickets, die aus einer eingegangenen E-Mail entstanden
               Meldet ein Mensch einen Praxisausfall, bekommt das Ticket
               wie bei Sprachnachrichten das Präfix "SERVERAUSFALL !!",
               Fälligkeit und Deadline sofort und den Tag DRINGEND.
-Letzte Änderung: 2026-12-07
+              Erkennt das LLM eine automatische Antwort an Menschen
+              (Praxis-Info für Patienten, Abwesenheit) ohne
+              Auto-Antwort-Header, merkt es das Ticket zum Schließen vor
+              (auto_reply.py).
+Letzte Änderung: 2026-12-10
 """
 
 import logging
@@ -33,6 +37,7 @@ import os
 import time
 from dataclasses import dataclass
 
+from .auto_reply import REASON_LLM
 from .contacts import (assign_person, contact_label, contact_name,
                        may_assign_person)
 from .duplicates import clean_mail_text, clip_text, compact_form
@@ -54,6 +59,7 @@ KEY_PREFIX = "mailtriage:"
 DETAIL_AUTOMATIC = "automatisch (LLM)"
 DETAIL_SYSTEM = "Systemmeldung, Beschreibung gesetzt"
 DETAIL_SYSTEM_KEPT = "Systemmeldung, unverändert"
+DETAIL_AUTO_REPLY = "Auto-Antwort (LLM)"
 # Ab dieser Übereinstimmung gilt die Beschreibung noch als der Mailtext.
 CONTENT_MATCH_PERCENT = 90
 STATUS_DONE = 1000
@@ -71,7 +77,8 @@ Antworte AUSSCHLIESSLICH mit einem JSON-Objekt, ohne Erklärtext davor oder
 danach, mit genau diesen Feldern:
 
 {
-  "art": "mensch", "systemmeldung" oder "automatik" (Regel unten),
+  "art": "mensch", "systemmeldung", "autoantwort" oder "automatik"
+         (Regel unten),
   "betreff": "Ticketbetreff nach den Betreff-Regeln unten",
   "beschreibung": "Beschreibung nach den Regeln unten",
   "melder_id": id der schreibenden Person aus der Ansprechpartnerliste
@@ -133,12 +140,23 @@ Art der Mail:
   Hardware-Alarme (iLO, iRMC/RMManager, USV), Monitoring, Backup-
   Ergebnisse (Veeam, Synology, Active Backup), Speicherplatz, Updates,
   Zertifikate, Quarantäne-Berichte, Statusreports.
+- "autoantwort": die automatische Antwort eines Postfachs, geschrieben
+  für Menschen, die der Praxis oder Firma schreiben - allgemeine
+  Informationen für Patienten (Rezepte, Überweisungen, Sprechzeiten,
+  Terminvergabe), "Ihre Mail ist eingegangen", Abwesenheitsnotizen und
+  Urlaubsvertretungen. Sie nimmt kein Anliegen an abasoft auf und ist auf
+  keine bestimmte Mail zugeschnitten. Dann bleiben "betreff" und
+  "beschreibung" leer ("").
 - "automatik": sonstige maschinelle Mails - Newsletter und Rundschreiben,
-  Eingangsbestätigungen fremder Ticketsysteme, Abwesenheitsnotizen,
+  Eingangsbestätigungen fremder Ticketsysteme (mit deren Ticketnummer),
   Unzustellbarkeitsmeldungen. Dann bleiben "betreff" und "beschreibung"
   leer ("").
+- Meldet ein Gerät oder Programm etwas, ist es nie "autoantwort", sondern
+  "systemmeldung". Schreibt ein Mensch persönlich, auch nur kurz
+  ("Danke, wir melden uns"), ist es "mensch".
 - Steht vor dem Text "Hinweis: Absender ist ein bekannter Systemabsender",
-  ist die Art "systemmeldung" oder "automatik", nie "mensch".
+  ist die Art "systemmeldung" oder "automatik", nie "mensch" oder
+  "autoantwort".
 
 Systemmeldungen - hier gelten statt der Regeln oben diese:
 - "betreff" bleibt leer (""): der Ticketbetreff ist der der Meldung und
@@ -160,12 +178,15 @@ Wörter, die wie Passwörter oder Zugangsdaten aussehen, sind im Text durch
 ART_HUMAN = "mensch"
 ART_SYSTEM = "systemmeldung"
 ART_AUTOMATIC = "automatik"
+# Automatische Antwort an Menschen (Praxis-Info, Abwesenheit) - wird nach
+# einer Wartezeit geschlossen (auto_reply.py).
+ART_AUTO_REPLY = "autoantwort"
+ARTS = (ART_HUMAN, ART_SYSTEM, ART_AUTO_REPLY, ART_AUTOMATIC)
 
 MAIL_SCHEMA = {
     "type": "object",
     "properties": {
-        "art": {"type": "string",
-                "enum": [ART_HUMAN, ART_SYSTEM, ART_AUTOMATIC]},
+        "art": {"type": "string", "enum": list(ARTS)},
         "betreff": {"type": "string"},
         "beschreibung": {"type": "string"},
         "melder_id": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
@@ -246,11 +267,15 @@ def parse_mail_triage(text, system_sender=False, contact_ids=None):
     if data is None:
         return None
     art = str(data.get("art") or "").strip().lower()
-    if art not in (ART_HUMAN, ART_SYSTEM, ART_AUTOMATIC):
+    if art not in ARTS:
         return None
     if system_sender and art == ART_HUMAN:
         art = ART_SYSTEM
-    if art == ART_AUTOMATIC:
+    if system_sender and art == ART_AUTO_REPLY:
+        # Ein Systemabsender antwortet nicht Menschen - geschlossen wird
+        # da nichts.
+        art = ART_AUTOMATIC
+    if art in (ART_AUTOMATIC, ART_AUTO_REPLY):
         return MailTriageResult(art=art, betreff="", beschreibung="")
     beschreibung = str(data.get("beschreibung") or "").strip()
     if not beschreibung:
@@ -279,8 +304,12 @@ class MailTriager:
     """Betreff und Beschreibung für je ein Mail-Ticket."""
 
     def __init__(self, cfg, client, llm, state, origin_lookup,
-                 clock=time.time, contacts_lookup=None):
+                 clock=time.time, contacts_lookup=None,
+                 schedule_auto_reply=None):
         self.cfg = cfg
+        # (ticket_id, Grund) -> merkt eine Auto-Antwort zum Schließen vor
+        # (AutoReplyCloser.schedule); ohne bleibt sie einfach liegen.
+        self.schedule_auto_reply = schedule_auto_reply
         self.client = client
         self.llm = llm
         self.state = state
@@ -412,6 +441,15 @@ class MailTriager:
                      "erzeugt - bleibt unverändert.", ticket_id,
                      mail.get("sender"))
             return DETAIL_AUTOMATIC
+        if result.art == ART_AUTO_REPLY:
+            # Nicht in _automatic: die Systemmail-Bündelung soll sie nicht
+            # zusammenführen - das entscheidet die Schleifen-Wache.
+            LOG.info("Ticket %d: Mail von %s ist laut LLM eine "
+                     "automatische Antwort an Menschen.", ticket_id,
+                     mail.get("sender"))
+            if self.schedule_auto_reply is not None:
+                self.schedule_auto_reply(ticket_id, REASON_LLM)
+            return DETAIL_AUTO_REPLY
         if result.art == ART_SYSTEM:
             self._automatic.add(ticket_id)
             if not settings.system_mails or not content_free:

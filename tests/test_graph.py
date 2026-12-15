@@ -7,8 +7,11 @@ Beschreibung: Prüft den Graph-Client ohne Netz: Aufbau der Abfragen (Filter,
               Auswahl der Felder, Text statt HTML), das Vereinfachen der
               Nachrichten, Ordner suchen/anlegen, Verschieben und die
               erneute Anmeldung nach einem abgelaufenen Token.
-Letzte Änderung: 2026-11-30
+Letzte Änderung: 2026-12-14
 """
+
+import sys
+import types
 
 import pytest
 
@@ -104,36 +107,19 @@ def test_list_messages_builds_the_query():
     assert call["headers"]["Prefer"] == 'outlook.body-content-type="text"'
 
 
-def test_existing_folder_is_found_not_created():
-    client, session = _client(_Response(payload={"value": [{"id": "F1"}]}))
-    assert client.ensure_folder("TANSS-Triage Quarantäne") == "F1"
-    assert len(session.calls) == 1
-    assert session.calls[0]["params"]["$filter"] == \
-        "displayName eq 'TANSS-Triage Quarantäne'"
-
-
-def test_missing_folder_is_created():
-    client, session = _client(_Response(payload={"value": []}),
-                              _Response(201, payload={"id": "F2"}))
-    assert client.ensure_folder("Kunde's Ablage") == "F2"
-    assert session.calls[0]["params"]["$filter"] == \
-        "displayName eq 'Kunde''s Ablage'"
-    assert session.calls[1]["method"] == "POST"
-    assert session.calls[1]["json"] == {"displayName": "Kunde's Ablage"}
-
-
-def test_find_folder_returns_empty_when_missing():
-    client, _ = _client(_Response(payload={"value": []}))
-    assert client.find_folder("gibt es nicht") == ""
-
-
-def test_move_message():
-    client, session = _client(_Response(201, payload={"id": "neu"}))
-    client.move_message("AAMk/1=", "F1")
+def test_delete_message():
+    client, session = _client(_Response(204))
+    assert client.delete_message("AAMk/1=") == {}
     call, = session.calls
-    assert call["method"] == "POST"
-    assert call["url"].endswith("/messages/AAMk%2F1%3D/move")
-    assert call["json"] == {"destinationId": "F1"}
+    assert call["method"] == "DELETE"
+    assert call["url"].endswith("/messages/AAMk%2F1%3D")
+
+
+def test_delete_of_a_vanished_mail_reports_404():
+    client, _ = _client(_Response(404, text="not found"))
+    with pytest.raises(GraphError) as caught:
+        client.delete_message("weg")
+    assert caught.value.status == 404
 
 
 def test_expired_token_is_renewed_once():
@@ -150,3 +136,23 @@ def test_error_carries_the_status():
     with pytest.raises(GraphError) as info:
         client.list_messages("inbox", 0)
     assert info.value.status == 403 and "Access is denied" in str(info.value)
+
+
+def test_client_secret_is_used_instead_of_the_certificate(monkeypatch):
+    created = {}
+
+    class FakeApp:
+        def __init__(self, client_id, authority, client_credential):
+            created.update(client_id=client_id, authority=authority,
+                           credential=client_credential)
+
+    monkeypatch.setitem(sys.modules, "msal", types.SimpleNamespace(
+        ConfidentialClientApplication=FakeApp))
+    cfg = GraphConfig(tenant_id="t-1", client_id="c-1",
+                      client_secret="geheim",
+                      private_key_file="gibt-es-nicht.pem",
+                      certificate_file="gibt-es-auch-nicht.pem")
+    GraphClient(cfg)._build_app()
+    assert created == {"client_id": "c-1",
+                       "authority": "https://login.microsoftonline.com/t-1",
+                       "credential": "geheim"}

@@ -11,7 +11,7 @@ Beschreibung: Dünner Client für die TANSS-REST-API (https://api-doc.tanss.de).
               einmal automatisch neu ein und wiederholt den Aufruf.
               apply_ticket_update fängt eine Eigenheit von TANSS ab: ein
               wirksames Update wird teils mit HTTP 400 quittiert.
-Letzte Änderung: 2026-11-30
+Letzte Änderung: 2026-12-15
 """
 
 import json
@@ -352,6 +352,26 @@ def update_took_effect(client, ticket_id, update):
         if key in update and fresh.get(key) != update[key]:
             return False
     return True
+
+
+def is_closed_ticket_error(error):
+    """Lehnt TANSS ab, weil das Ticket schon geschlossen ist? (HTTP 403
+    CANT_CHANGE_CLOSED_TICKETS - Kommentare gehen weiterhin, Änderungen
+    am Ticket nicht.)"""
+    return (isinstance(error, TanssApiError) and error.status == 403
+            and "CANT_CHANGE_CLOSED_TICKETS" in str(error))
+
+
+def is_gone_ticket_error(error):
+    """Kennt TANSS das Ticket nicht mehr (zusammengeführt oder gelöscht)?
+    Beim Anlegen einer Leistung: HTTP 404 SUPPORT_VALIDATION_ERROR_WRONG_VALUE
+    für das Feld ticketId; sonst TICKET_NOT_EXISTS."""
+    if not isinstance(error, TanssApiError) or error.status != 404:
+        return False
+    text = str(error)
+    return ("TICKET_NOT_EXISTS" in text
+            or ('"field":"ticketId"' in text
+                and "SUPPORT_VALIDATION_ERROR_WRONG_VALUE" in text))
 
 
 def apply_ticket_update(client, ticket_id, update):
