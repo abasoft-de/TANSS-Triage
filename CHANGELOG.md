@@ -5,6 +5,18 @@ Alle nennenswerten Änderungen an TANSS-Triage stehen in dieser Datei.
 Das Format folgt [Keep a Changelog](https://keepachangelog.com/de/1.1.0/),
 die Versionierung folgt [SemVer](https://semver.org/lang/de/) (x.y.z).
 
+## [Unveröffentlicht]
+
+### Behoben
+
+- **Verfrühte Meldung zur Fortsetzung einer Schleife:** Das Journal
+  meldete "setzt die Schleife mit Originalticket … fort" schon beim Start
+  der Wache - auch wenn die Antwort dann nachweislich zu einem anderen
+  Ticket gehörte und dorthin zusammengeführt wurde (15.12.2026, 15:39:
+  angekündigt #262635, zusammengeführt in #262914). Die Meldung kommt
+  jetzt erst, wenn das Originalticket feststeht, und nur, wenn es das der
+  früheren Schleife ist.
+
 ## [0.13.1] - 2026-12-15
 
 ### Hinzugefügt

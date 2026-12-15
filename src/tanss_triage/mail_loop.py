@@ -494,12 +494,9 @@ class MailLoopGuard:
             expires=now + self._watch_seconds(), first=first)
         for row in rows:
             self._add_ticket(watch, row)
+        # Ob die Wache die frühere Schleife wirklich fortsetzt, zeigt erst
+        # find_original - gemeldet wird es darum in write_up.
         watch.resume_id, watch.resume_seen = self._remembered(sender, now)
-        if watch.resume_id:
-            LOG.info("Mailschleife %s: setzt die Schleife mit Originalticket "
-                     "%d fort (zuletzt %s).", sender, watch.resume_id,
-                     time.strftime("%d.%m. %H:%M",
-                                   time.localtime(watch.resume_seen)))
         self.watches[sender] = watch
         return watch
 
@@ -734,8 +731,14 @@ class MailLoopGuard:
     def write_up(self, job):
         """Führt Schleifentickets zusammen und vermerkt die Schleife."""
         watch = job["watch"]
+        decided = bool(watch.original_id)
         original, earlier = self.find_original(watch)
         watch.original_id = original
+        if not decided and watch.resume_id and original == watch.resume_id:
+            LOG.info("Mailschleife %s: setzt die Schleife mit Originalticket "
+                     "%d fort (zuletzt %s).", watch.sender, original,
+                     time.strftime("%d.%m. %H:%M",
+                                   time.localtime(watch.resume_seen)))
         self._remember(watch)
         with self._lock:
             self._loop_tickets.update([original, *earlier])

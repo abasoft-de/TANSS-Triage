@@ -501,13 +501,21 @@ def _revive(harness, minutes=20):
     harness.run_jobs()
 
 
-def test_revived_loop_is_merged_into_the_old_original(tmp_path):
+RESUME_LOG = "setzt die Schleife mit Originalticket"
+
+
+def test_revived_loop_is_merged_into_the_old_original(tmp_path, caplog):
     """Wie am 11.12.: Der Mailserver der Praxis hielt eine Antwort 19
     Minuten zurück, die Wache war schon ausgelaufen."""
     harness = Harness(tmp_path, intercept=False)
     _end_first_loop(harness)
-    _revive(harness)
+    with caplog.at_level("INFO", logger="tanss_triage.mail_loop"):
+        _revive(harness)
     assert harness.client.merges == [(5010, 5001), (5011, 5001)]
+    # Gemeldet wird die Fortsetzung genau einmal, mit dem alten Ticket.
+    resumed = [record.getMessage() for record in caplog.records
+               if RESUME_LOG in record.getMessage()]
+    assert len(resumed) == 1 and "5001 fort" in resumed[0]
     assert [comment[0] for comment in harness.client.comments] == [5001]
     body = harness.client.comments[0][2]
     assert "Fortsetzung der Schleife" in body
@@ -523,7 +531,7 @@ def test_revived_loop_survives_a_restart(tmp_path):
     assert restarted.client.merges == [(5010, 5001), (5011, 5001)]
 
 
-def test_new_contact_starts_a_new_loop_instead(tmp_path):
+def test_new_contact_starts_a_new_loop_instead(tmp_path, caplog):
     """Eine Kollegin schrieb der Praxis inzwischen aus Ticket 5050 - darauf
     antwortet der Autoresponder, das ist eine neue Schleife."""
     harness = Harness(tmp_path, intercept=False)
@@ -533,9 +541,13 @@ def test_new_contact_starts_a_new_loop_instead(tmp_path):
                                  sender="support@abasoft.de",
                                  subject="Ihr Drucker",
                                  text="Wir haben den Treiber getauscht.")
-    _revive(harness)
+    with caplog.at_level("INFO", logger="tanss_triage.mail_loop"):
+        _revive(harness)
     assert harness.client.merges == [(5010, 5050), (5011, 5050)]
     assert "Fortsetzung" not in harness.client.comments[0][2]
+    # Wie am 15.12. um 15:39 (#262914): Die Wache kündigte die Fortsetzung
+    # in #262635 an und führte dann in ein anderes Ticket zusammen.
+    assert RESUME_LOG not in caplog.text
 
 
 def test_old_loop_is_not_resumed_after_resume_hours(tmp_path):
