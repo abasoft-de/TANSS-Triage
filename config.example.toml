@@ -203,6 +203,12 @@ enabled = true
 # Gehört das Ticket danach zu einer Schleife, wurde es zusammengeführt,
 # bearbeitet oder jemandem zugewiesen, bleibt es.
 delay_minutes = 15
+# Antwortet die Auto-Antwort auf eine Mail, die jemand in den
+# origin_minutes davor aus einem Ticket geschrieben hat, wird ihr Ticket
+# sofort in dieses Ticket zusammengeführt statt geschlossen. Status und
+# Zuweisung des Zieltickets bleiben. Gelingt das nicht, wird geschlossen.
+merge_into_origin = true
+origin_minutes = 15
 support_type_id = 55
 duration_minutes = 0
 accounting_type_id = 1
@@ -292,6 +298,20 @@ lookup_hours = 48
 ignore_senders = ["mailer-daemon@", "postmaster@"]
 # Schleifentickets ins Originalticket zusammenführen.
 merge = true
+# Sammelticket je Schleife (nur mit merge): Im Originalticket bleibt eine
+# automatische Antwort; das nächste Schleifenticket wird zum
+# "Mailschleifen-Sammelticket <Absender> - akuter Handlungsbedarf" (Betreff,
+# Beschreibung, Tag), alle weiteren gehen dort hinein. Angelegt wird nichts.
+# Es bleibt offen und bekommt keine Leistung, bis jemand die Schleife
+# abgestellt hat. false = alles ins Originalticket.
+collect = true
+# Tag des Sammeltickets (54 = "Interne-IT"; 0 = keiner). Der Name steht nur
+# im Log.
+collect_tag_id = 54
+collect_tag_name = "Interne-IT"
+# Firma des Sammeltickets, wenn TANSS das Schleifenticket keiner zugeordnet
+# hat (100000 = die eigene).
+collect_fallback_company_id = 100000
 # So lange nach dem Ende einer Wache gilt ihr Originalticket weiter: Lebt
 # die Schleife desselben Absenders wieder auf (etwa weil sein Mailserver
 # eine Antwort zurückhielt), wird ins alte Originalticket zusammengeführt

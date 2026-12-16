@@ -7,9 +7,10 @@ Beschreibung: Prüft die Erledigung automatischer Antworten: Erkennen am
               Header (ohne Unzustellbarkeit, Systemabsender, eigene
               Absender), Vormerken und Wartezeit, Vorrang der
               Schleifen-Wache, Schließen mit Leistung und Zuweisung, die
-              Fälle, in denen das Ticket bleibt, und das Urteil
-              "autoantwort" der Mail-Triage.
-Letzte Änderung: 2026-12-15
+              Fälle, in denen das Ticket bleibt, das Urteil
+              "autoantwort" der Mail-Triage und das Zusammenführen ins
+              Ticket, aus dem dem Absender kurz zuvor geschrieben wurde.
+Letzte Änderung: 2026-12-16
 """
 
 import json
@@ -42,13 +43,20 @@ TICKET = {"id": 6020, "title": "Email-Antwort", "content": PATIENT_INFO,
 
 class FakeClient:
     def __init__(self, ticket=TICKET, error=None, support_error=None,
-                 update_error=None):
+                 update_error=None, merge_error=None):
         self.ticket = ticket
         self.error = error
         self.support_error = support_error
         self.update_error = update_error
+        self.merge_error = merge_error
         self.supports = []
         self.updates = []
+        self.merges = []
+
+    def merge_tickets(self, source_id, destination_id):
+        if self.merge_error:
+            raise self.merge_error
+        self.merges.append((source_id, destination_id))
 
     def get_ticket(self, ticket_id):
         if self.error:
@@ -70,16 +78,18 @@ class FakeClient:
 
 
 def _closer(tmp_path, client=None, mail=AUTO_REPLY_MAIL, claim="",
-            delay=0, dry_run=False):
+            delay=0, dry_run=False, reply_origin=None, on_merged=None):
     cfg = Config()
     cfg.state.db_path = str(tmp_path / "state.db")
+    cfg.tanss.base_url = "https://tanss.abasoft.de"
     cfg.auto_reply.delay_minutes = delay
     cfg.dry_run = dry_run
     state = State(cfg.state.db_path)
     client = client or FakeClient()
     closer = AutoReplyCloser(cfg=cfg, client=client, state=state,
                              origin_lookup=lambda ticket_id: mail,
-                             loop_claim=lambda ticket_id: claim)
+                             loop_claim=lambda ticket_id: claim,
+                             reply_origin=reply_origin, on_merged=on_merged)
     return closer, client, state
 
 
@@ -419,3 +429,134 @@ def test_database_outage_postpones_closing(tmp_path):
     closer.process_ticket(5001)
     assert client.supports == []
     assert not state.is_done("autoreply:5001")
+
+
+# -- ins Ursprungsticket zusammenführen -------------------------------------
+
+# Wie #262994 (16.12.2026): Eine Kollegin schrieb der Praxis aus Ticket
+# 5050, deren Postfach antwortete automatisch - als neues Ticket 6020.
+REPLY_TO_COLLEAGUE = dict(
+    AUTO_REPLY_MAIL, subject="Info Emailbearbeitung",
+    headers={"auto-submitted": "auto-replied",
+             "in-reply-to": "<190526421.404.1797434272120@tanss-openjdk>"})
+
+
+def _origin(target=5050, calls=None):
+    def reply_origin(mail_id, sender, reference):
+        if calls is not None:
+            calls.append((mail_id, sender, reference))
+        return target
+    return reply_origin
+
+
+def test_reply_to_a_colleague_is_merged_into_her_ticket_at_once(tmp_path):
+    calls, noted = [], []
+    closer, client, state = _closer(
+        tmp_path, mail=REPLY_TO_COLLEAGUE, delay=15, claim="beobachtet",
+        reply_origin=_origin(calls=calls),
+        on_merged=lambda ticket_id, target, mail: noted.append(
+            (ticket_id, target, mail["mail_id"])))
+    assert closer.consider(6020) is True
+    assert client.merges == [(6020, 5050)]
+    assert calls == [(950, "kontakt@praxis-beispiel.de",
+                      "<190526421.404.1797434272120@tanss-openjdk>")]
+    # erledigt, nicht vorgemerkt - und die Wache weiß Bescheid
+    assert state.is_done(item_key(6020))
+    assert "#5050" in state.detail(item_key(6020))
+    assert not state.is_pending(item_key(6020))
+    assert noted == [(6020, 5050, 950)]
+    assert client.supports == [] and client.updates == []
+    # ein zweiter Blick fasst nichts mehr an
+    assert closer.consider(6020) is False
+    assert client.merges == [(6020, 5050)]
+
+
+def test_reply_to_a_tanss_confirmation_is_not_merged(tmp_path):
+    """Die Eingangsbestätigung schrieb kein Mensch - schließen wie bisher."""
+    calls = []
+    confirmation = dict(REPLY_TO_COLLEAGUE, headers={
+        "auto-submitted": "auto-replied",
+        "in-reply-to": "<y0EfzI1QpD8sDmoj@TANSS.abasoft.de>"})
+    no_reference = dict(REPLY_TO_COLLEAGUE,
+                        headers={"auto-submitted": "auto-replied"})
+    for number, mail in enumerate((confirmation, no_reference)):
+        (tmp_path / str(number)).mkdir()
+        closer, client, state = _closer(tmp_path / str(number), mail=mail,
+                                        reply_origin=_origin(calls=calls))
+        assert closer.consider(6020) is False
+        assert client.merges == [] and calls == []
+        assert state.is_pending(item_key(6020))
+
+
+def test_without_an_origin_ticket_the_reply_is_closed_as_before(tmp_path):
+    for number, target in enumerate((0, None, 6020)):
+        # kein Treffer, Datenbank weg, das Ticket selbst
+        (tmp_path / str(number)).mkdir()
+        closer, client, state = _closer(tmp_path / str(number),
+                                        mail=REPLY_TO_COLLEAGUE,
+                                        reply_origin=_origin(target))
+        assert closer.consider(6020) is False
+        assert client.merges == []
+        assert state.is_pending(item_key(6020))
+        closer.process_ticket(6020)
+        assert len(client.supports) == 1
+
+
+def test_refused_merge_falls_back_to_closing(tmp_path):
+    refused = TanssApiError("PUT /api/v1/tickets/6020/merge/5050 -> HTTP "
+                            "403: CANT_CHANGE_CLOSED_TICKETS", status=403)
+    closer, client, state = _closer(tmp_path, mail=REPLY_TO_COLLEAGUE,
+                                    client=FakeClient(merge_error=refused),
+                                    reply_origin=_origin())
+    assert closer.consider(6020) is False
+    assert state.is_pending(item_key(6020))
+
+
+def test_failing_lookup_falls_back_to_closing(tmp_path):
+    def broken(mail_id, sender, reference):
+        raise RuntimeError("Datenbank")
+    closer, client, state = _closer(tmp_path, mail=REPLY_TO_COLLEAGUE,
+                                    reply_origin=broken)
+    assert closer.consider(6020) is False
+    assert client.merges == [] and state.is_pending(item_key(6020))
+
+
+def test_merging_can_be_switched_off_and_needs_the_lookup(tmp_path):
+    (tmp_path / "off").mkdir()
+    closer, client, state = _closer(tmp_path / "off",
+                                    mail=REPLY_TO_COLLEAGUE,
+                                    reply_origin=_origin())
+    closer.cfg.auto_reply.merge_into_origin = False
+    assert closer.consider(6020) is False
+    assert client.merges == [] and state.is_pending(item_key(6020))
+    # ohne Nachschlagen (Einzellauf ohne Datenbank-Anbindung)
+    (tmp_path / "bare").mkdir()
+    closer, client, state = _closer(tmp_path / "bare",
+                                    mail=REPLY_TO_COLLEAGUE)
+    assert closer.consider(6020) is False
+    assert client.merges == []
+
+
+def test_loop_ticket_is_not_merged_by_the_closer(tmp_path):
+    closer, client, _ = _closer(tmp_path, mail=REPLY_TO_COLLEAGUE,
+                                claim="Schleife", reply_origin=_origin())
+    assert closer.consider(6020) is False
+    assert client.merges == []
+
+
+def test_dry_run_merges_nothing(tmp_path):
+    closer, client, state = _closer(tmp_path, mail=REPLY_TO_COLLEAGUE,
+                                    dry_run=True, reply_origin=_origin())
+    assert closer.consider(6020) is False
+    assert client.merges == []
+    assert not state.is_done(item_key(6020))
+
+
+def test_plain_mail_is_never_looked_up(tmp_path):
+    calls = []
+    plain = dict(REPLY_TO_COLLEAGUE,
+                 headers={"in-reply-to": "<1.2@tanss-openjdk>"})
+    closer, client, _ = _closer(tmp_path, mail=plain,
+                                reply_origin=_origin(calls=calls))
+    assert closer.consider(6020) is False
+    assert calls == [] and client.merges == []

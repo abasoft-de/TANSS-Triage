@@ -40,7 +40,7 @@ Beschreibung: Stoppt Mailschleifen zwischen TANSS und dem Autoresponder
               Originalticket zusammengeführt statt in ein neues.
               Die Auto-Antwort-Erledigung (auto_reply.py) fragt über
               claim(), bevor sie ein Ticket schließt: die Wache geht vor.
-Letzte Änderung: 2026-12-14
+Letzte Änderung: 2026-12-16
 """
 
 import logging
@@ -51,9 +51,10 @@ from collections import deque
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
+from .db import STATUS_DONE
 from .similarity import is_similar, sender_matches, subjects_match
 from .system_mails import auto_submitted, is_auto_reply, is_system_sender
-from .tanss_client import TanssApiError
+from .tanss_client import TanssApiError, apply_ticket_update
 
 LOG = logging.getLogger("tanss_triage.mail_loop")
 
@@ -70,6 +71,11 @@ MAILBOX_LOOKBACK_SECONDS = 120
 # erste automatische Antwort kam, hat derselbe Absender kurz zuvor
 # ausgelöst.
 PREVIOUS_TICKET_SECONDS = 15 * 60
+# So lange vor einer Auto-Antwort im Postfach darf die Mail aus einem
+# Ticket liegen, deren Wiederholung sie sein könnte. Großzügig, weil
+# Mailserver Auto-Antworten zurückhalten (20 Minuten bei #262994) -
+# gelöscht wird ohnehin nur, wenn dieselbe Antwort schon am Ticket hängt.
+REPEAT_LOOKBACK_SECONDS = 60 * 60
 # So weit geht die Suche nach dem Originalticket höchstens zurück.
 MAX_CHAIN = 25
 # Originalticket beendeter Wachen je Absender im Zustand (resume_hours);
@@ -82,13 +88,23 @@ PREVENT_LOOKBACK_SECONDS = 5 * 60
 # ein neues anzulegen und zu bestätigen.
 TICKET_NUMBER = re.compile(r"#\s*\d{5,}")
 PREVENT_REASON = "Auto-Antwort auf eine TANSS-Mail"
+REPEAT_REASON = "dieselbe Auto-Antwort hängt schon am Ticket"
 
 NOTICE_TITLE = "Mailschleife erkannt"
 NOTICE_NOT_STOPPED = (
     "Ohne Postfach-Zugriff fängt TANSS-Triage keine Mails ab - die "
     "Schleife läuft weiter, bis der Autoresponder schweigt. Weitere "
     "Schleifentickets werden hier zusammengeführt.")
+NOTICE_NOT_STOPPED_COLLECT = (
+    "Ohne Postfach-Zugriff fängt TANSS-Triage keine Mails ab - die "
+    "Schleife läuft weiter, bis der Autoresponder schweigt. Weitere "
+    "Schleifentickets gehen ins Sammelticket #%d.")
 SKIP_REASON = "Auto-Antwort (Sache der Schleifen-Wache)"
+# State-Schlüssel der Sammeltickets
+COLLECT_PREFIX = "mailloop-collect:"
+COLLECT_SKIP_REASON = "Sammelticket einer Mailschleife"
+COLLECT_TITLE = "Mailschleifen-Sammelticket %s - akuter Handlungsbedarf"
+COLLECT_REPLY_HEADING = "--- Text der automatischen Antwort ---"
 
 
 @dataclass
@@ -113,6 +129,16 @@ class Watch:
     resume_id: int = 0
     resume_seen: float = 0
     refused_id: int = 0             # altes Originalticket, das nichts annahm
+    # Tickets, die schon jemand anders zusammengeführt hat (die
+    # Auto-Antwort-Erledigung ins Ursprungsticket): Sie zählen weiter als
+    # Schleifenmail, sind aber nicht mehr zusammenzuführen.
+    gone: set = field(default_factory=set)
+    # Sammelticket der Schleife (0 = noch keins) und das der Schleife, die
+    # diese Wache fortsetzt.
+    collect_id: int = 0
+    resume_collect: int = 0
+    kept: bool = False              # eine Auto-Antwort hängt im Original
+    pointed: bool = False           # Hinweis dort nennt das Sammelticket
 
     @property
     def confirmed(self):
@@ -191,9 +217,75 @@ def prevent_reason(message, domain):
     return PREVENT_REASON
 
 
+def repeat_candidate(message, domain):
+    """Könnte diese Postfach-Mail die Wiederholung einer Auto-Antwort
+    sein, die schon an einem Ticket hängt?
+
+    Eine automatische Antwort (Auto-Antwort-Header, nicht auto-generated)
+    auf eine Mail (In-Reply-To), die keine Eingangsbestätigung von TANSS
+    ist - also womöglich auf eine Mail, die jemand aus einem Ticket
+    schrieb. Ob das stimmt und ob dort schon dieselbe Antwort hängt,
+    prüft der Aufrufer.
+    """
+    headers = message.get("headers")
+    if is_generated(headers) or not is_auto_reply(headers):
+        return False
+    reference = in_reply_to(headers).lower()
+    if not reference:
+        return False
+    return not (domain and ("@%s>" % domain.lower()) in reference)
+
+
+def matches_reference_any(mails, references, percent):
+    """Gleicht eine dieser Mails (Dicts mit subject, text) einer bekannten
+    Schleifenmail?"""
+    return any(matches_reference(mail.get("subject"), mail.get("text"),
+                                 references, percent)
+               for mail in mails or [])
+
+
+def is_collection_ticket(state, ticket_id):
+    """Ist das Ticket das Sammelticket einer Schleife? Der Vermerk steht im
+    State und übersteht einen Neustart: Mail-Triage, Duplikatprüfung und
+    Auto-Antwort-Erledigung lassen es in Ruhe."""
+    return state.is_done("%s%d" % (COLLECT_PREFIX, int(ticket_id)))
+
+
+def build_collection(sender, original=0):
+    """Betreff und Beschreibung des Sammeltickets einer Schleife.
+
+    original: das Ticket, in dem die erste automatische Antwort hängt (0,
+    wenn das Sammelticket selbst das Originalticket ist).
+    """
+    lines = [
+        "Von TANSS-Triage zum Sammelticket gemacht. AKUTER "
+        "HANDLUNGSBEDARF.",
+        "",
+        "Zwischen dem Postfach %s und TANSS läuft eine Mailschleife: Die "
+        "automatische Antwort des Postfachs erzeugt ein Ticket, dessen "
+        "Eingangsbestätigung löst die nächste automatische Antwort aus."
+        % sender,
+        "",
+        "Bitte die Schleife abstellen: die automatische Antwort beim "
+        "Absender abschalten lassen oder ihn vom Mailabruf ausnehmen. "
+        "Solange sie läuft, kommen hier weitere Tickets an.",
+        "",
+        "In diesem Ticket sammelt TANSS-Triage die Tickets der Schleife. Es "
+        "bleibt offen und bekommt keine Leistung, bis die Ursache behoben "
+        "ist."]
+    if original:
+        lines.append("Die erste automatische Antwort hängt im Ticket #%d; "
+                     "dort steht auch der Hinweis auf dieses Ticket."
+                     % original)
+    return COLLECT_TITLE % sender, "\n".join(lines)
+
+
 def build_notice(sender, merged, caught, not_stopped=False, resumed=0,
-                 refused=0):
+                 refused=0, collected=(), collect_id=0):
     """Titel und Text des Hinweis-Kommentars im Originalticket.
+
+    collected: Tickets, die ins Sammelticket collect_id gingen (0 = es gibt
+    kein eigenes Sammelticket).
 
     not_stopped: die Wache fängt nichts ab (kein Postfach-Zugriff) - der
     Kommentar sagt, dass die Schleife weiterläuft. resumed: Zeitpunkt, zu
@@ -212,9 +304,16 @@ def build_notice(sender, merged, caught, not_stopped=False, resumed=0,
     if merged:
         lines.append("Zusammengeführt: %s"
                      % ", ".join("#%d" % ticket_id for ticket_id in merged))
+    if collect_id:
+        lines.append("Sammelticket der Schleife: #%d - dorthin gehen alle "
+                     "weiteren Schleifentickets und Hinweise." % collect_id)
+        if collected:
+            lines.append("Ins Sammelticket zusammengeführt: %s" % ", ".join(
+                "#%d" % ticket_id for ticket_id in collected))
     if not_stopped:
         lines.append("")
-        lines.append(NOTICE_NOT_STOPPED)
+        lines.append(NOTICE_NOT_STOPPED_COLLECT % collect_id if collect_id
+                     else NOTICE_NOT_STOPPED)
     if caught:
         lines.append("")
         lines.append("Abgefangen und aus dem Postfach gelöscht (liegen dort "
@@ -336,6 +435,8 @@ class MailLoopGuard:
         """
         if not self.active:
             return ""
+        if self.is_collection(ticket_id):
+            return COLLECT_SKIP_REASON
         mail = self.lookups.fetch_origin_mail(ticket_id)
         if mail is None:
             raise RuntimeError("TANSS-Datenbank nicht verfügbar.")
@@ -358,6 +459,8 @@ class MailLoopGuard:
         """
         if not self.active:
             return ""
+        if self.is_collection(ticket_id):
+            return "Schleife"
         with self._lock:
             if ticket_id in self._loop_tickets:
                 return "Schleife"
@@ -365,6 +468,38 @@ class MailLoopGuard:
                    for watch in self.watches.values()):
                 return "beobachtet"
         return ""
+
+    def note_merged(self, ticket_id, target_id, mail=None):
+        """Die Auto-Antwort-Erledigung hat ein Ticket ins Ursprungsticket
+        zusammengeführt. Für die Wache gilt dieses Ticket ab jetzt als
+        Originalticket: Wird eine Schleife daraus, gehören die weiteren
+        Tickets dorthin - und das zusammengeführte fasst sie nicht mehr an.
+
+        War die Erledigung schneller als detect, kennt die Wache die
+        Auto-Antwort noch nicht - und sähe sie auch nie (ihre Mail ist am
+        Zielticket nicht mehr die erste). Mit mail (die Ursprungsmail des
+        Tickets) beginnt die Wache darum hier: Die Antwort auf die
+        Eingangsbestätigung ist schon unterwegs und soll im Postfach
+        abgefangen werden.
+        """
+        if not self.active:
+            return
+        with self._lock:
+            watched = any(ticket_id in watch.tickets
+                          for watch in self.watches.values())
+        if not watched and mail:
+            mail_id = mail.get("mail_id")
+            if mail_id not in self._seen_mails:
+                self._seen_mails.append(mail_id)
+                self.observe(dict(mail, ticket_id=ticket_id,
+                                  created=int(self.clock())))
+        with self._lock:
+            for watch in self.watches.values():
+                if ticket_id not in watch.tickets:
+                    continue
+                watch.gone.add(ticket_id)
+                if not watch.original_id:
+                    watch.original_id = target_id
 
     # -- Erkennung in der TANSS-Datenbank
 
@@ -406,6 +541,10 @@ class MailLoopGuard:
             return
         if is_generated(row.get("headers")):
             # Benachrichtigung, keine Antwort - Sache der Bündelung.
+            return
+        if row.get("ticket_id") and self.is_collection(row["ticket_id"]):
+            # Nach dem Zusammenführen ist eine Schleifenmail die erste
+            # Mail des Sammeltickets - kein neues Schleifenticket.
             return
         now = self.clock()
         percent = self.settings.similarity_percent
@@ -496,26 +635,29 @@ class MailLoopGuard:
             self._add_ticket(watch, row)
         # Ob die Wache die frühere Schleife wirklich fortsetzt, zeigt erst
         # find_original - gemeldet wird es darum in write_up.
-        watch.resume_id, watch.resume_seen = self._remembered(sender, now)
+        (watch.resume_id, watch.resume_seen,
+         watch.resume_collect) = self._remembered(sender, now)
         self.watches[sender] = watch
         return watch
 
     def _remembered(self, sender, now):
-        """(Originalticket, Zeitpunkt) der letzten Schleife dieses
-        Absenders, wenn sie höchstens resume_hours zurückliegt; sonst
-        (0, 0)."""
+        """(Originalticket, Zeitpunkt, Sammelticket) der letzten Schleife
+        dieses Absenders, wenn sie höchstens resume_hours zurückliegt;
+        sonst (0, 0, 0). Vermerke von vor dem Sammelticket haben nur zwei
+        Angaben."""
         hours = int(self.settings.resume_hours or 0)
         if hours <= 0:
-            return 0, 0
+            return 0, 0, 0
         try:
-            ticket_id, seen = self.state.detail(
+            ticket_id, seen, *rest = self.state.detail(
                 REMEMBER_PREFIX + sender).split()
             ticket_id, seen = int(ticket_id), float(seen)
+            collect = int(rest[0]) if rest else 0
         except ValueError:          # kein oder kaputter Vermerk
-            return 0, 0
+            return 0, 0, 0
         if not ticket_id or now - seen > hours * 3600:
-            return 0, 0
-        return ticket_id, seen
+            return 0, 0, 0
+        return ticket_id, seen, collect
 
     def _abandon_resume(self, watch):
         """Gibt die Fortsetzung auf: Das alte Originalticket nahm kein
@@ -526,6 +668,8 @@ class MailLoopGuard:
         watch.refused_id = watch.resume_id
         watch.resume_id = 0
         watch.resume_seen = 0
+        watch.resume_collect = 0
+        watch.collect_id = 0
         watch.original_id = 0
         if not self.cfg.dry_run:
             for sender in watch.senders or [watch.sender]:
@@ -535,7 +679,10 @@ class MailLoopGuard:
         """Merkt das Originalticket der Wache für alle ihre Adressen."""
         if not watch.original_id or self.cfg.dry_run:
             return
-        detail = "%d %d" % (watch.original_id, int(self.clock()))
+        collect = watch.collect_id
+        if not collect and watch.original_id == watch.resume_id:
+            collect = watch.resume_collect     # noch nicht wieder gebraucht
+        detail = "%d %d %d" % (watch.original_id, int(self.clock()), collect)
         for sender in watch.senders or [watch.sender]:
             self.state.mark_done(REMEMBER_PREFIX + sender, watch.original_id,
                                  detail)
@@ -592,7 +739,9 @@ class MailLoopGuard:
         pending = [message for message in messages
                    if message.get("id") not in self._handled
                    and ((message.get("sender") or "").lower() in watches
-                        or prevent_reason(message, domain))]
+                        or prevent_reason(message, domain)
+                        or (preventing
+                            and repeat_candidate(message, domain)))]
         if not pending:
             return
         # Was TANSS davon schon abgeholt hat, steht seit Beginn der Wache
@@ -624,7 +773,39 @@ class MailLoopGuard:
             if prevent_reason(message, domain):
                 self._prevent(message, sender, now)
                 continue
+            if preventing and repeat_candidate(message, domain):
+                self._drop_repeat(message, sender, now)
+                continue
             self._handled.add(message.get("id"))
+
+    def _drop_repeat(self, message, sender, now):
+        """Löscht eine Auto-Antwort auf die Mail aus einem Ticket, wenn
+        dieselbe Antwort dort schon hängt: Schreibt jemand der Praxis ein
+        zweites Mal, kommt ihre Abwesenheitsnotiz noch einmal - eine am
+        Ticket genügt. Die erste bleibt liegen; aus ihr macht TANSS ein
+        Ticket, das die Auto-Antwort-Erledigung dorthin zusammenführt."""
+        if self._ignored(sender):
+            self._handled.add(message.get("id"))
+            return
+        received = int(message.get("received") or now)
+        ticket_id = self.lookups.outbound_ticket(
+            [sender], received, received - REPEAT_LOOKBACK_SECONDS)
+        if ticket_id is None:
+            return                   # Datenbank weg - gleich noch einmal
+        known = (self.lookups.inbound_mails_of_ticket(ticket_id, sender)
+                 if ticket_id else [])
+        if known is None:
+            return
+        if not matches_reference(
+                message.get("subject"), message.get("text"),
+                [(row.get("subject"), row.get("text")) for row in known],
+                self.settings.similarity_percent):
+            self._handled.add(message.get("id"))
+            return
+        if self._delete(message, sender, REPEAT_REASON):
+            LOG.info("Auto-Antwort von %s (\"%s\") gelöscht - dieselbe "
+                     "hängt schon an Ticket %d.", sender,
+                     message.get("subject"), ticket_id)
 
     def _prevent(self, message, sender, now):
         """Löscht eine Auto-Antwort auf eine TANSS-Mail, bevor daraus ein
@@ -729,7 +910,12 @@ class MailLoopGuard:
                                      "caught": caught})
 
     def write_up(self, job):
-        """Führt Schleifentickets zusammen und vermerkt die Schleife."""
+        """Führt Schleifentickets zusammen und vermerkt die Schleife.
+
+        Mit collect bleibt im Originalticket eine automatische Antwort,
+        alle weiteren Schleifentickets wandern ins Sammelticket der
+        Schleife.
+        """
         watch = job["watch"]
         decided = bool(watch.original_id)
         original, earlier = self.find_original(watch)
@@ -742,54 +928,203 @@ class MailLoopGuard:
         self._remember(watch)
         with self._lock:
             self._loop_tickets.update([original, *earlier])
-        merged = []
+        pending = []
         for ticket_id in list(earlier) + list(job.get("tickets") or []):
-            if ticket_id == original or ticket_id in merged:
+            if ticket_id != original and ticket_id not in pending \
+                    and ticket_id not in watch.gone:
+                pending.append(ticket_id)
+        if not self.settings.merge:
+            pending = []
+        collect = watch.collect_id
+        promoted = False            # in diesem Lauf entstand das Sammelticket
+        merged, collected = [], []
+        for ticket_id in pending:
+            if ticket_id == collect:
                 continue
-            if not self.settings.merge:
-                continue
+            target = original
+            if self.settings.collect and self._keeps_reply(watch, original):
+                # Erst jetzt entsteht das Sammelticket: Geht nur ein
+                # Ticket ins Originalticket, braucht es keins.
+                if not collect:
+                    collect = self._collection(watch, original, ticket_id)
+                    promoted = bool(collect)
+                    if collect == ticket_id:
+                        continue    # es ist jetzt selbst das Sammelticket
+                if collect:
+                    target = collect
             if self.cfg.dry_run:
-                LOG.info("[dry-run] Mailschleife %s: Ticket %d würde in "
-                         "#%d zusammengeführt.", watch.sender, ticket_id,
-                         original)
+                LOG.info("[dry-run] Mailschleife %s: Ticket %d würde in #%d "
+                         "zusammengeführt.", watch.sender, ticket_id, target)
+                if target == original:
+                    watch.kept = True
                 continue
             try:
-                self.client.merge_tickets(ticket_id, original)
+                self.client.merge_tickets(ticket_id, target)
             except TanssApiError as error:
                 LOG.warning("Mailschleife %s: Ticket %d ließ sich nicht in "
                             "#%d zusammenführen: %s", watch.sender,
-                            ticket_id, original, error)
+                            ticket_id, target, error)
                 if watch.resume_id and original == watch.resume_id \
-                        and not merged:
-                    # Das alte Originalticket nimmt nichts an (etwa weil
-                    # es geschlossen ist): neu suchen, als gäbe es keine
-                    # frühere Schleife.
+                        and not merged and not collected:
+                    # Das alte Original- oder Sammelticket nimmt nichts an
+                    # (etwa weil es gelöscht ist): neu suchen, als gäbe es
+                    # keine frühere Schleife.
                     self._abandon_resume(watch)
                     return self.write_up(job)
                 continue
-            merged.append(ticket_id)
+            if target == original:
+                merged.append(ticket_id)
+                watch.kept = True
+            else:
+                collected.append(ticket_id)
+        if collected:
+            self._remember(watch)
         caught = job.get("caught") or []
-        if not merged and not caught:
+        if not merged and not collected and not caught and not promoted:
             return
-        LOG.info("Mailschleife %s: Originalticket %d - %d Tickets "
-                 "zusammengeführt, %d Mails abgefangen.", watch.sender,
-                 original, len(merged), len(caught))
+        separate = collect if collect and collect != original else 0
+        if separate:
+            LOG.info("Mailschleife %s: Originalticket %d, Sammelticket %d - "
+                     "%d Tickets zusammengeführt (%d davon ins "
+                     "Sammelticket), %d Mails abgefangen.", watch.sender,
+                     original, separate, len(merged) + len(collected),
+                     len(collected), len(caught))
+        else:
+            LOG.info("Mailschleife %s: Originalticket %d - %d Tickets "
+                     "zusammengeführt, %d Mails abgefangen.", watch.sender,
+                     original, len(merged), len(caught))
         not_stopped = not self.intercepting
-        if not_stopped and watch.noticed:
+        if not_stopped and watch.noticed and (not separate or watch.pointed):
             # Ohne Postfach läuft die Schleife weiter; ein Kommentar je
-            # weiterem Ticket wäre nur Lärm - das Journal genügt.
+            # weiterem Ticket wäre nur Lärm - das Journal genügt. Nur der
+            # Verweis aufs Sammelticket kommt noch ins Originalticket.
             return
         resumed = (watch.resume_seen
                    if watch.resume_id and original == watch.resume_id else 0)
         title, body = build_notice(", ".join(watch.senders) or watch.sender,
                                    merged, caught, not_stopped=not_stopped,
-                                   resumed=resumed, refused=watch.refused_id)
+                                   resumed=resumed, refused=watch.refused_id,
+                                   collected=collected, collect_id=separate)
+        # Im Originalticket steht der Hinweis, bis er das Sammelticket
+        # nennt; jeder weitere steht im Sammelticket - sonst füllte er das
+        # Ticket des Kunden doch wieder.
+        target = separate if separate and watch.pointed else original
         if self.cfg.dry_run:
-            LOG.info("[dry-run] Kommentar an Ticket %d:\n%s\n%s", original,
+            LOG.info("[dry-run] Kommentar an Ticket %d:\n%s\n%s", target,
                      title, body)
             return
-        self.client.post_comment(original, title, body, internal=True)
+        self.client.post_comment(target, title, body, internal=True)
         watch.noticed = True
+        if separate:
+            watch.pointed = True
+
+    # -- Sammelticket
+
+    def is_collection(self, ticket_id):
+        """Ist das Ticket das Sammelticket einer Schleife?"""
+        return is_collection_ticket(self.state, ticket_id)
+
+    def _keeps_reply(self, watch, original):
+        """Hängt im Originalticket schon eine automatische Antwort der
+        Schleife? Dann gehören die weiteren ins Sammelticket."""
+        if watch.kept or watch.gone or original in watch.tickets:
+            return True
+        if watch.resume_collect and original == watch.resume_id:
+            # Fortsetzung: Die erste Antwort blieb beim letzten Mal dort.
+            return True
+        for sender in watch.senders or [watch.sender]:
+            known = self.lookups.inbound_mails_of_ticket(original, sender)
+            if matches_reference_any(known, watch.references,
+                                     self.settings.similarity_percent):
+                watch.kept = True
+                return True
+        return False
+
+    def _collection(self, watch, original, candidate):
+        """Das Sammelticket der Schleife; beim ersten Bedarf entsteht es.
+
+        Angelegt wird nichts: Ein Ticket, das die Schleife ohnehin erzeugt
+        hat, wird zum Sammelticket - das Originalticket, wenn es selbst
+        nur eine automatische Antwort ist (niemand hat sie ausgelöst, den
+        wir kennen), sonst candidate, das Schleifenticket, das gerade
+        zusammenzuführen wäre. 0, wenn sich keins dazu machen lässt - dann
+        geht candidate ins Originalticket.
+        """
+        if watch.collect_id:
+            return watch.collect_id
+        sender = ", ".join(watch.senders) or watch.sender
+        if watch.resume_collect and original == watch.resume_id:
+            collect = watch.resume_collect
+        elif (self._is_loop_mail(
+                watch, self.lookups.fetch_origin_mail(original) or {})
+              and self._promote(sender, original, 0)):
+            collect = original
+        elif self._promote(sender, candidate, original):
+            collect = candidate
+        else:
+            return 0
+        watch.collect_id = collect
+        if not self.cfg.dry_run:
+            self.state.mark_done("%s%d" % (COLLECT_PREFIX, collect), collect,
+                                 sender)
+        with self._lock:
+            self._loop_tickets.add(collect)
+        return collect
+
+    def _collect_tag_label(self):
+        return (self.settings.collect_tag_name
+                or "#%d" % int(self.settings.collect_tag_id or 0))
+
+    def _promote(self, sender, ticket_id, original):
+        """Macht ein Schleifenticket zum Sammelticket: Betreff, Beschreibung
+        und Tag - Status und Zuweisung bleiben, eine Leistung gibt es nicht.
+
+        False, wenn es nicht taugt: nicht lesbar oder schon erledigt (ein
+        erledigtes lässt TANSS nicht ändern - CANT_CHANGE_CLOSED_TICKETS -,
+        und offen wäre es auch nicht). Scheitert erst das Kennzeichnen,
+        bleibt es trotzdem das Sammelticket.
+        """
+        try:
+            ticket = self.client.get_ticket(ticket_id)
+        except TanssApiError as error:
+            LOG.warning("Mailschleife %s: Ticket %d nicht lesbar - wird "
+                        "nicht zum Sammelticket: %s", sender, ticket_id,
+                        error)
+            return False
+        if ticket.get("statusId") == STATUS_DONE:
+            return False
+        if self.cfg.dry_run:
+            LOG.info("[dry-run] Mailschleife %s: Ticket %d würde zum "
+                     "Sammelticket (Betreff, Beschreibung, Tag %s).", sender,
+                     ticket_id, self._collect_tag_label())
+            return True
+        title, content = build_collection(sender, original)
+        reply = (ticket.get("content") or "").strip()
+        if reply:
+            content += "\n\n%s\n%s" % (COLLECT_REPLY_HEADING, reply)
+        # Wie die Mail-Triage: das ganze Ticket zurückschreiben.
+        update = dict(ticket)
+        update["title"] = title
+        update["content"] = content
+        if not update.get("companyId"):
+            update["companyId"] = int(
+                self.settings.collect_fallback_company_id)
+        try:
+            apply_ticket_update(self.client, ticket_id, update)
+            tag_id = int(self.settings.collect_tag_id or 0)
+            if tag_id and tag_id not in {
+                    entry.get("tagId") or entry.get("id") for entry in
+                    self.client.get_ticket_tags(ticket_id) or []}:
+                self.client.add_ticket_tag(ticket_id, tag_id)
+        except TanssApiError as error:
+            LOG.warning("Mailschleife %s: Ticket %d ließ sich nicht als "
+                        "Sammelticket kennzeichnen: %s", sender, ticket_id,
+                        error)
+            return True
+        LOG.info("Mailschleife %s: Ticket %d ist jetzt das Sammelticket "
+                 "(Tag %s) - akuter Handlungsbedarf.", sender, ticket_id,
+                 self._collect_tag_label())
+        return True
 
     def find_original(self, watch):
         """Das Ticket, mit dem die Schleife begann.

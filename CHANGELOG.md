@@ -5,7 +5,36 @@ Alle nennenswerten Änderungen an TANSS-Triage stehen in dieser Datei.
 Das Format folgt [Keep a Changelog](https://keepachangelog.com/de/1.1.0/),
 die Versionierung folgt [SemVer](https://semver.org/lang/de/) (x.y.z).
 
-## [Unveröffentlicht]
+## [0.14.0] - 2026-12-16
+
+### Hinzugefügt
+
+- **Mailschleifen-Sammelticket** (`[mail_loop] collect`, `collect_tag_id`,
+  `collect_fallback_company_id`): Im Originalticket bleibt eine
+  automatische Antwort; das nächste Schleifenticket wird zum
+  "Mailschleifen-Sammelticket <Absender> - akuter Handlungsbedarf", alle
+  weiteren gehen dort hinein. #262635, ein echtes Kundenticket, bekam am
+  15.12.2026 58 Mails und 56 Kommentare. Angelegt wird nichts: Ein Ticket
+  der Schleife bekommt Betreff, Beschreibung und den Tag "Interne-IT". Es
+  bleibt offen und bekommt keine Leistung. Ist das Originalticket selbst
+  nur eine automatische Antwort, wird es zum Sammelticket. Eine wieder
+  auflebende Schleife nutzt dasselbe Sammelticket. Mail-Triage,
+  Duplikatprüfung und Auto-Antwort-Erledigung lassen es in Ruhe.
+- **Auto-Antwort ins Ursprungsticket** (`[auto_reply] merge_into_origin`,
+  `origin_minutes`): Antwortet ein Postfach automatisch auf eine Mail, die
+  jemand aus einem Ticket geschrieben hat, wird das Ticket der Antwort
+  sofort in dieses Ticket zusammengeführt statt nach 15 Minuten
+  geschlossen. In 60 Tagen erzeugten 37 solche Antworten von 18 Absendern
+  ein eigenes Ticket; die Kolleg*innen schlossen sie meist von Hand, bevor
+  der Dienst an der Reihe war. Die Mail-Triage (LLM) entfällt für diese
+  Tickets. Am Zielticket bleiben Status und Zuweisung, auch ein erledigtes
+  bleibt erledigt (geprüft an #262996). Gesucht wird ab der Sendezeit der
+  Antwort - #262994 kam 20 Minuten verspätet an. Fällt zurück auf das
+  Schließen, wenn sich kein Ticket findet oder TANSS ablehnt.
+- **Wiederholte Auto-Antworten löschen** (mit `[mail_loop] prevent`): Hängt
+  dieselbe Auto-Antwort schon am Ticket, aus dem dem Absender geschrieben
+  wurde, löscht die Wache die Wiederholung im Postfach (praxis-waldbrunn
+  antwortete am 15. und 16.12. auf zwei Mails aus #252857).
 
 ### Behoben
 

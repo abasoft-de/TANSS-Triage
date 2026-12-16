@@ -374,6 +374,24 @@ Rückantwort"). TANSS-Triage erledigt das selbst (`[auto_reply]`):
   (Backup, Sensorwerte, Monitoring, `auto-generated`), Systemabsender,
   Unzustellbarkeitsmeldungen (MAILER-DAEMON, "Undelivered", "Unzustellbar")
   und Mails eigener Absender bleiben offen.
+- **Antwort auf die Mail aus einem Ticket** (`merge_into_origin`,
+  Voreinstellung an): Hat jemand dem Absender in den `origin_minutes` (15)
+  vor seiner Antwort aus einem Ticket geschrieben, wird das Ticket der
+  Auto-Antwort sofort in dieses Ticket zusammengeführt statt geschlossen -
+  die Abwesenheitsnotiz steht dann dort, wo geschrieben wurde, und das
+  Ticket der Auto-Antwort verschwindet nach wenigen Sekunden aus der
+  Liste (wie #262908, #262982, #262994). Gemessen wird an der Sendezeit
+  der Antwort, nicht an der Anlage ihres Tickets: Mailserver halten
+  Auto-Antworten bis zu 20 Minuten zurück. Voraussetzungen: Die Antwort
+  nennt im `In-Reply-To` eine Mail, die keine Eingangsbestätigung von
+  TANSS ist und nicht als eingegangene Mail in der Datenbank steht (sonst
+  galt sie etwa einer Nachricht über tele-x). Am Zielticket ändert TANSS
+  dabei weder Status noch Zuweisung, auch ein erledigtes bleibt erledigt;
+  es bekommt die Markierung "Beachten" und einen internen Kommentar
+  "Tickets wurden zusammengeführt" (geprüft am 16.12.2026 an #262996).
+  Lehnt TANSS ab oder findet sich kein Ticket, wird wie unten geschlossen.
+  Darauf muss die Wache nicht warten: Wird eine Schleife daraus, führt sie
+  die weiteren Tickets in dasselbe Ticket.
 - **Die Schleifen-Wache geht vor:** Das Ticket wird nur vorgemerkt (im
   State, übersteht einen Neustart) und erst nach `delay_minutes` (15)
   geschlossen. Beobachtet die Wache es dann noch, wartet das Schließen;
@@ -476,6 +494,33 @@ Graph-Zugang - unterbricht die Schleife:
      übrigen Regeln neu und vergisst den Vermerk; der Kommentar nennt das
      alte Ticket;
    - sonst das erste Schleifenticket.
+4. **Sammelticket** (`collect = true`, nur mit `merge`): Damit das Ticket
+   des Kunden nicht zugeschüttet wird (#262635 bekam am 15.12.2026
+   58 Mails und 56 Kommentare), bleibt im Originalticket genau eine
+   automatische Antwort. Das nächste Schleifenticket wird zum
+   **"Mailschleifen-Sammelticket <Absender> - akuter Handlungsbedarf"**,
+   alle weiteren gehen dort hinein:
+   - Angelegt wird nichts - das Programm nimmt ein Ticket, das die
+     Schleife ohnehin erzeugt hat, und setzt Betreff, Beschreibung und
+     den Tag `collect_tag_id` (54 = "Interne-IT"). Die Beschreibung sagt,
+     was zu tun ist; der Text der automatischen Antwort steht darunter.
+   - Status und Zuweisung bleiben, wie TANSS sie beim Mail-Ticket gesetzt
+     hat (neu, niemandem zugewiesen), die Firma auch (ohne Firma:
+     `collect_fallback_company_id`). Es bekommt **keine Leistung und
+     bleibt offen**, bis jemand die Schleife abgestellt hat.
+   - Es entsteht erst, wenn ein zweites Schleifenticket zusammenzuführen
+     wäre - fängt die Wache alles im Postfach ab, gibt es keins.
+   - Der erste Hinweis "Mailschleife erkannt" steht im Originalticket und
+     nennt das Sammelticket; jeder weitere Hinweis steht im Sammelticket.
+   - Ist das Originalticket selbst nur eine automatische Antwort (niemand
+     aus dem Haus hat sie ausgelöst, wie bei #262699) und noch offen, wird
+     es zum Sammelticket.
+   - Lebt die Schleife binnen `resume_hours` wieder auf, geht alles ins
+     selbe Sammelticket.
+   - Mail-Triage, Duplikatprüfung und Auto-Antwort-Erledigung lassen ein
+     Sammelticket in Ruhe (Vermerk im Zustand, auch nach einem Neustart).
+   - Taugt ein Schleifenticket nicht (nicht lesbar, schon erledigt), geht
+     es wie bisher ins Originalticket, und das nächste wird Sammelticket.
 
 **Vorbeugend löschen** (`prevent = true`, nur mit `intercept`): Dann
 fragt die Wache das Postfach ständig ab, nicht nur während einer Wache,
@@ -495,6 +540,17 @@ Bestätigung nicht mehr. Etwa jede achte Mail holt TANSS schneller ab
 (Abruf minütlich, die Wache alle 15 s); die übernehmen Wache und
 Auto-Antwort-Erledigung. `--graph-check` markiert die Kandidaten der
 letzten 24 Stunden mit `[weg]`.
+
+Mit `prevent` löscht die Wache außerdem **wiederholte Auto-Antworten auf
+Mails aus einem Ticket**: Schreibt jemand der Praxis ein zweites Mal,
+kommt ihre Abwesenheitsnotiz noch einmal. Hängt dieselbe Antwort
+(Betreff und Text gleichen sich zu `similarity_percent`) schon an dem
+Ticket, aus dem dem Absender in der Stunde davor geschrieben wurde, wird
+die neue im Postfach gelöscht - eine am Ticket genügt. Die erste bleibt
+liegen: Aus ihr macht TANSS ein Ticket, das die Auto-Antwort-Erledigung
+ins Ursprungsticket führt (`merge_into_origin`). War TANSS bei einer
+Wiederholung schneller, wird auch sie zusammengeführt; dann hängen zwei
+am Ticket.
 
 **Ohne Graph** (`intercept = false`, Voreinstellung) erkennt die Wache die
 Schleife und führt jedes Schleifenticket zusammen, sobald es da ist; sie

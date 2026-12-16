@@ -20,7 +20,7 @@ Beschreibung: Kommandozeile von TANSS-Triage. Ohne Optionen startet der
               Thread (mit Graph auch mit Postfach-Zugriff). Sauberes Ende
               bei SIGTERM/SIGINT (systemd). Die übrigen Kommandos sind
               Einzelläufe für Test und Diagnose.
-Letzte Änderung: 2026-12-14
+Letzte Änderung: 2026-12-16
 """
 
 import argparse
@@ -45,7 +45,8 @@ from .duplicates import DuplicateChecker
 from .llm import build_llm
 from .logging_setup import setup_logging
 from .mail_assignment import MailAssigner
-from .mail_loop import MailLoopGuard, message_domain, prevent_reason
+from .mail_loop import (MailLoopGuard, is_collection_ticket, message_domain,
+                        prevent_reason)
 from .mail_triage import MailTriager
 from .masking import configure as configure_masking
 from .poller import Poller
@@ -155,7 +156,13 @@ def build_auto_reply_closer(cfg, client, state, guard=None):
     return AutoReplyCloser(
         cfg=cfg, client=client, state=state,
         origin_lookup=lambda ticket_id: fetch_origin_mail(cfg.db, ticket_id),
-        loop_claim=guard.claim if guard else None)
+        loop_claim=guard.claim if guard else None,
+        reply_origin=lambda mail_id, sender, reference:
+            db.reply_origin_ticket(
+                cfg.db, mail_id, sender, reference,
+                window_seconds=int(cfg.auto_reply.origin_minutes) * 60,
+                known_seconds=int(cfg.mail_loop.lookup_hours) * 3600),
+        on_merged=guard.note_merged if guard else None)
 
 
 def build_mail_assigner(cfg, client, state):
@@ -197,6 +204,8 @@ def build_mail_loop_guard(cfg, client, state, enqueue):
             db.ticket_by_message_id(cfg.db, message_id, since),
         outbound_ticket=lambda recipient, before, since: db.outbound_ticket(
             cfg.db, recipient, before, since),
+        inbound_mails_of_ticket=lambda ticket_id, sender:
+            db.inbound_mails_of_ticket(cfg.db, ticket_id, sender),
         previous_ticket_of_sender=lambda sender, before_id, since:
             db.previous_ticket_of_sender(cfg.db, sender, before_id, since),
         fetch_origin_mail=lambda ticket_id: fetch_origin_mail(cfg.db,
@@ -251,7 +260,15 @@ def serve(cfg, client):
         und sieht Firma und Person; die Bündelung nutzt das Urteil der
         Triage, ob die Mail maschinell erzeugt ist.
         """
-        closer.consider(ticket_id)
+        if guard.is_collection(ticket_id):
+            # Sammelticket einer Mailschleife: Seine "Ursprungsmail" ist
+            # eine Schleifenmail - Betreff, Tag und offener Status sollen
+            # bleiben, wie die Wache sie gesetzt hat.
+            return
+        if closer.consider(ticket_id):
+            # Auto-Antwort, ins Ursprungsticket zusammengeführt - das
+            # Ticket gibt es nicht mehr.
+            return
         assigner.process_ticket(ticket_id)
         triager.process_ticket(ticket_id)
         merger.process_ticket(ticket_id)
@@ -259,6 +276,8 @@ def serve(cfg, client):
     def handle_duplicate(ticket_id):
         """Duplikatprüfung - bei Systemmails vorher die Bündelung, die auf
         die Firmenzuweisung gewartet hat."""
+        if guard.is_collection(ticket_id):
+            return
         if merger.process_ticket(ticket_id):
             return
         checker.check_ticket(ticket_id)
@@ -447,7 +466,13 @@ def main(argv=None):
             LOG.info("Mail-Triage ruht ([mail_triage] enabled ist false "
                      "oder kein LLM) - nur Formular-Zuordnung und "
                      "Systemmail-Prüfung laufen.")
-        closer.consider(arguments.mail_ticket)
+        if is_collection_ticket(state, arguments.mail_ticket):
+            print("Ticket %d ist das Sammelticket einer Mailschleife - es "
+                  "bleibt, wie es ist." % arguments.mail_ticket)
+            return 0
+        if closer.consider(arguments.mail_ticket):
+            # Auto-Antwort, ins Ursprungsticket zusammengeführt.
+            return 0
         assigner.process_ticket(arguments.mail_ticket, force=True)
         triager.process_ticket(arguments.mail_ticket, force=True)
         merger.process_ticket(arguments.mail_ticket, force=True)

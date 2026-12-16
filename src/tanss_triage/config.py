@@ -8,7 +8,7 @@ Beschreibung: Konfiguration von TANSS-Triage. Secrets kommen aus der .env
               werden relativ zum Projektstamm gesucht, damit ein systemd-Dienst
               und ein manueller Aufruf dieselben Werte sehen. check() liefert
               Klartextfehler statt Ausnahmen beim Laden.
-Letzte Änderung: 2026-12-14
+Letzte Änderung: 2026-12-16
 """
 
 import os
@@ -221,6 +221,14 @@ class AutoReplyConfig:
     # beobachtet 10 Minuten, [mail_loop] watch_minutes). Gehört das Ticket
     # dann zu einer Schleife oder wurde es zusammengeführt, bleibt es.
     delay_minutes: int = 15
+    # Antwortet die Auto-Antwort auf eine Mail, die jemand aus einem
+    # Ticket geschrieben hat (bis origin_minutes vor ihr), wird ihr Ticket
+    # sofort in dieses Ticket zusammengeführt statt geschlossen: Die
+    # Abwesenheitsnotiz steht dann dort, wo geschrieben wurde. Status und
+    # Zuweisung des Zieltickets bleiben, auch ein erledigtes bleibt
+    # erledigt. Gelingt das nicht, wird wie bisher geschlossen.
+    merge_into_origin: bool = True
+    origin_minutes: int = 15
     # leistungen_typ.ID (55 = "01 EVA Anwenderfragen"), Dauer in Minuten,
     # abrechnungstyp.ID (1 = Arbeitszeit) - wie bei leeren
     # Sprachnachrichten.
@@ -320,6 +328,22 @@ class MailLoopConfig:
         "mailer-daemon@", "postmaster@"])
     # Schleifentickets ins Originalticket zusammenführen.
     merge: bool = True
+    # Sammelticket je Schleife (nur mit merge): Im Originalticket bleibt
+    # eine automatische Antwort; das nächste Schleifenticket wird zum
+    # "Mailschleifen-Sammelticket ... - akuter Handlungsbedarf" (Betreff,
+    # Beschreibung, Tag), und alle weiteren wandern dort hinein - das
+    # Ticket des Kunden wird nicht zugeschüttet (#262635 bekam am
+    # 15.12.2026 58 Mails und 56 Kommentare). Angelegt wird nichts. Das
+    # Sammelticket trägt den Tag collect_tag_id (54 = "Interne-IT"),
+    # bekommt keine Leistung und bleibt offen, bis jemand die Schleife
+    # abgestellt hat. Ist das Originalticket selbst nur eine automatische
+    # Antwort, wird es zum Sammelticket.
+    collect: bool = True
+    collect_tag_id: int = 54
+    collect_tag_name: str = "Interne-IT"        # nur fürs Log
+    # Firma des Sammeltickets, wenn TANSS das Schleifenticket keiner
+    # zugeordnet hat.
+    collect_fallback_company_id: int = 100000
     # So lange nach dem Ende einer Wache gilt ihr Originalticket weiter:
     # Meldet sich derselbe Absender in dieser Zeit wieder mit einer
     # automatischen Antwort, die sich keinem anderen Ticket zuordnen lässt

@@ -18,7 +18,7 @@ Beschreibung: Read-only-Blicke in die TANSS-MariaDB (Zugangsdaten aus
               offenen Tickets eines Systemabsenders und die Suche nach
               Message-IDs (zeitlich eingegrenzt über mails_receivers.sent)
               bzw. nach der letzten Mail an einen Kunden.
-Letzte Änderung: 2026-12-03
+Letzte Änderung: 2026-12-16
 """
 
 import email.utils
@@ -595,6 +595,59 @@ def previous_ticket_of_sender(db_cfg, sender, before_id, since):
     if rows is None:
         return None
     return rows[0]["ticket_id"] if rows else 0
+
+
+def reply_origin_ticket(db_cfg, mail_id, sender, reference, window_seconds,
+                        known_seconds, slack_seconds=120):
+    """Ticket, aus dem TANSS dem Absender kurz vor dessen Mail mail_id
+    geschrieben hat - das Ticket, in das seine automatische Antwort
+    gehört; 0 ohne Treffer, None ohne Datenbank.
+
+    Gemessen wird an der Sendezeit der Antwort (Date-Header, steht in
+    mails_receivers.sent), nicht an der Anlage ihres Tickets: Mailserver
+    halten Auto-Antworten mitunter 20 Minuten zurück (#262994).
+    reference ist ihr In-Reply-To. Steht die Mail, auf die sie antwortet,
+    in der Datenbank (bis known_seconds zurück), war es keine Mail aus
+    einem Ticket - deren Message-IDs legt TANSS nicht ab -, sondern eine
+    eingegangene (etwa die Nachricht der Praxis über tele-x): kein
+    Treffer.
+    """
+    rows = _query(db_cfg, """
+        SELECT MIN(sent) AS sent FROM mails_receivers WHERE mailID = %s
+        """, (int(mail_id),))
+    if rows is None:
+        return None
+    sent = int((rows[0].get("sent") if rows else 0) or 0)
+    if not sent:
+        return 0
+    if reference:
+        known = ticket_by_message_id(db_cfg, reference,
+                                     sent - int(known_seconds))
+        if known is None:
+            return None
+        if known:
+            return 0
+    return outbound_ticket(db_cfg, [sender], sent + int(slack_seconds),
+                           sent - int(window_seconds))
+
+
+def inbound_mails_of_ticket(db_cfg, ticket_id, sender, limit=10,
+                            text_limit=6000):
+    """Die letzten eingegangenen Mails eines Absenders an einem Ticket:
+    Liste von Dicts (subject, text), None ohne Datenbank.
+
+    Für die Schleifen-Wache: Hängt dieselbe automatische Antwort schon am
+    Ticket, braucht es sie kein zweites Mal.
+    """
+    return _query(db_cfg, """
+        SELECT m.subject AS subject,
+               LEFT(IF(m.bodyPlain <> '', m.bodyPlain, m.body), %s) AS text
+        FROM bug_mails bm
+        JOIN mails m ON m.ID = bm.mailID AND m.inbound = 'Y'
+        WHERE bm.bugID = %s AND LOWER(m.senderEMail) = %s
+        ORDER BY m.ID DESC LIMIT %s
+        """, (int(text_limit), int(ticket_id),
+              (sender or "").strip().lower(), int(limit)))
 
 
 def outbound_ticket(db_cfg, recipients, before, since):

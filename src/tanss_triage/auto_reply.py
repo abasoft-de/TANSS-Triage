@@ -21,13 +21,20 @@ Beschreibung: Schließt Tickets, die nur aus der automatischen Antwort eines
               noch offen und niemandem (außer dem Programm) zugewiesen ist.
               Geschlossen wird wie bei leeren Sprachnachrichten: Leistung,
               Status erledigt, Zuweisung an das Programm.
-Letzte Änderung: 2026-12-15
+              Antwortet die Auto-Antwort auf eine Mail, die jemand kurz
+              zuvor aus einem Ticket geschrieben hat, wird ihr Ticket
+              stattdessen sofort in dieses Ticket zusammengeführt
+              (merge_into_origin): Die Abwesenheitsnotiz gehört dorthin,
+              wo geschrieben wurde. Darauf muss die Wache nicht warten -
+              wird eine Schleife daraus, führt sie in dasselbe Ticket.
+Letzte Änderung: 2026-12-16
 """
 
 import logging
 import re
 
 from .closing import closing_update, support_for
+from .mail_loop import in_reply_to, message_domain
 from .similarity import sender_matches
 from .system_mails import is_auto_reply, is_system_sender
 from .tanss_client import (TanssApiError, apply_ticket_update,
@@ -63,7 +70,8 @@ def is_bounce(mail):
 class AutoReplyCloser:
     """Merkt Auto-Antwort-Tickets vor und schließt sie nach der Wartezeit."""
 
-    def __init__(self, cfg, client, state, origin_lookup, loop_claim=None):
+    def __init__(self, cfg, client, state, origin_lookup, loop_claim=None,
+                 reply_origin=None, on_merged=None):
         self.cfg = cfg
         self.client = client
         self.state = state
@@ -72,6 +80,12 @@ class AutoReplyCloser:
         self.origin_lookup = origin_lookup
         # ticket_id -> "" | "beobachtet" | "Schleife" (MailLoopGuard.claim)
         self.loop_claim = loop_claim
+        # (mail_id, sender, in_reply_to) -> Ticket, aus dem dem Absender
+        # kurz vor seiner Antwort geschrieben wurde (db.reply_origin_ticket;
+        # 0 = keins, None = DB nicht da). Ohne wird nur geschlossen.
+        self.reply_origin = reply_origin
+        # (ticket_id, target_id, mail): MailLoopGuard.note_merged
+        self.on_merged = on_merged
 
     @property
     def active(self):
@@ -99,19 +113,98 @@ class AutoReplyCloser:
         return REASON_HEADER
 
     def consider(self, ticket_id):
-        """Prüft die Ursprungsmail auf einen Auto-Antwort-Header und merkt
-        das Ticket vor; wirft nie."""
+        """Prüft die Ursprungsmail auf einen Auto-Antwort-Header. Gehört
+        die Antwort in ein Ticket, aus dem kurz zuvor geschrieben wurde,
+        wird sie dorthin zusammengeführt; sonst wird das Ticket zum
+        Schließen vorgemerkt. Wirft nie.
+
+        Liefert True, wenn es das Ticket nicht mehr gibt (zusammengeführt)
+        - dann ist nichts mehr aufzubereiten.
+        """
         if not self.active:
-            return
+            return False
         try:
             mail = self.origin_lookup(ticket_id)
         except Exception as error:
             LOG.warning("Ticket %d: Ursprungsmail nicht lesbar (%s) - keine "
                         "Auto-Antwort-Prüfung.", ticket_id, error)
-            return
+            return False
         reason = self.header_reason(mail)
-        if reason:
-            self.schedule(ticket_id, reason)
+        if not reason:
+            return False
+        if self.merge_into_origin(ticket_id, mail):
+            return True
+        self.schedule(ticket_id, reason)
+        return False
+
+    # -- Ins Ursprungsticket zusammenführen
+
+    def origin_ticket(self, ticket_id, mail):
+        """Das Ticket, aus dem die Mail geschrieben wurde, auf die diese
+        Auto-Antwort antwortet - oder 0.
+
+        Die Antwort muss sich auf eine Mail beziehen (In-Reply-To), und
+        zwar nicht auf eine Eingangsbestätigung von TANSS: Die schreibt
+        kein Mensch, und ihr Ticket ist die Auto-Antwort selbst oder eine
+        Schleife - Sache der Wache.
+        """
+        reference = in_reply_to(mail.get("headers"))
+        if not reference:
+            return 0
+        domain = message_domain(self.cfg)
+        if domain and ("@%s>" % domain) in reference.lower():
+            return 0
+        sender = (mail.get("sender") or "").strip().lower()
+        target = self.reply_origin(mail.get("mail_id"), sender, reference)
+        if not target or target == ticket_id:
+            return 0
+        return target
+
+    def merge_into_origin(self, ticket_id, mail):
+        """Führt das Ticket einer Auto-Antwort in das Ticket zusammen, aus
+        dem dem Absender kurz zuvor geschrieben wurde. True, wenn das
+        geschehen ist; wirft nie."""
+        if not self.cfg.auto_reply.merge_into_origin \
+                or self.reply_origin is None:
+            return False
+        key = item_key(ticket_id)
+        if self.state.is_done(key) or self.state.is_pending(key):
+            return False
+        if self.loop_claim and self.loop_claim(ticket_id) == "Schleife":
+            return False                # die Wache führt es schon zusammen
+        sender = (mail.get("sender") or "").strip().lower()
+        try:
+            target = self.origin_ticket(ticket_id, mail)
+        except Exception as error:
+            LOG.warning("Ticket %d: Ursprungsticket der Auto-Antwort nicht "
+                        "ermittelbar (%s) - wird stattdessen geschlossen.",
+                        ticket_id, error)
+            return False
+        if not target:
+            return False
+        if self.cfg.dry_run:
+            LOG.info("[dry-run] Ticket %d: Auto-Antwort von %s würde in "
+                     "#%d zusammengeführt.", ticket_id, sender, target)
+            return False
+        try:
+            self.client.merge_tickets(ticket_id, target)
+        except Exception as error:
+            LOG.warning("Ticket %d: Auto-Antwort ließ sich nicht in #%d "
+                        "zusammenführen (%s) - wird stattdessen "
+                        "geschlossen.", ticket_id, target, error)
+            return False
+        self.state.mark_done(key, ticket_id,
+                             "in Ursprungsticket #%d zusammengeführt" % target)
+        LOG.info("Ticket %d: Auto-Antwort von %s in #%d zusammengeführt - "
+                 "von dort wurde dem Absender kurz vorher geschrieben.",
+                 ticket_id, sender, target)
+        if self.on_merged:
+            try:
+                self.on_merged(ticket_id, target, mail)
+            except Exception:
+                LOG.exception("Ticket %d: Schleifen-Wache nicht "
+                              "benachrichtigt.", ticket_id)
+        return True
 
     def schedule(self, ticket_id, reason):
         """Merkt ein Ticket zum Schließen vor - höchstens einmal."""

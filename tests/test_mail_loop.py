@@ -12,7 +12,7 @@ Beschreibung: Prüft die Mailschleifen-Wache: Beginn einer Wache (Header
               erfundenen Adressen und Texten. Dazu der Betrieb ohne
               Postfach (nur erkennen und zusammenführen) und eine Praxis,
               deren zwei Adressen einander antworten.
-Letzte Änderung: 2026-12-14
+Letzte Änderung: 2026-12-16
 """
 
 from types import SimpleNamespace
@@ -22,7 +22,8 @@ from tanss_triage.graph import GraphError
 from tanss_triage.mail_loop import (CURSOR, NOTICE_NOT_STOPPED, NOTICE_TITLE,
                                     PREVENT_REASON, prevent_reason,
                                     SKIP_REASON, MailLoopGuard,
-                                    belongs_to_loop, build_notice)
+                                    belongs_to_loop, build_collection,
+                                    build_notice, repeat_candidate)
 from tanss_triage.state import State
 from tanss_triage.tanss_client import TanssApiError
 
@@ -79,10 +80,36 @@ class FakeGraph:
 
 
 class FakeClient:
-    def __init__(self, merge_error=None):
+    def __init__(self, merge_error=None, update_error=None):
         self.merge_error = merge_error
+        self.update_error = update_error
         self.merges = []
         self.comments = []
+        self.companies = {}             # Ticket -> Firma (sonst 369)
+        self.statuses = {}              # Ticket -> Status (sonst 1)
+        self.unreadable = set()         # Tickets, die sich nicht lesen lassen
+        self.updates = []
+        self.tags = []                  # (Ticket, Tag-ID)
+
+    def get_ticket(self, ticket_id):
+        if ticket_id in self.unreadable:
+            raise TanssApiError("GET -> HTTP 500", status=500)
+        return {"id": ticket_id, "title": "Ihre Anfrage", "content": TEXT,
+                "statusId": self.statuses.get(ticket_id, 1),
+                "assignedToEmployeeId": 0,
+                "companyId": self.companies.get(ticket_id, 369)}
+
+    def update_ticket(self, ticket_id, update):
+        if self.update_error:
+            raise self.update_error
+        self.updates.append((ticket_id, dict(update)))
+
+    def get_ticket_tags(self, ticket_id):
+        return [{"tagId": tag_id} for ticket, tag_id in self.tags
+                if ticket == ticket_id]
+
+    def add_ticket_tag(self, ticket_id, tag_id):
+        self.tags.append((ticket_id, tag_id))
 
     def merge_tickets(self, source_id, destination_id):
         if self.merge_error:
@@ -97,11 +124,14 @@ class Harness:
     """Wache mit gefakter Datenbank, Graph, Client und Uhr."""
 
     def __init__(self, tmp_path, graph=None, client=None, dry_run=False,
-                 intercept=True):
+                 intercept=True, collect=False):
         self.cfg = Config()
         self.cfg.state.db_path = str(tmp_path / "state.db")
         self.cfg.mail_loop.enabled = True
         self.cfg.mail_loop.intercept = intercept
+        # Die älteren Tests prüfen das Zusammenführen ins Originalticket;
+        # das Sammelticket hat eigene (collect=True).
+        self.cfg.mail_loop.collect = collect
         self.cfg.tanss.base_url = "https://tanss.abasoft.de"
         self.cfg.dry_run = dry_run
         self.state = State(self.cfg.state.db_path)
@@ -115,6 +145,7 @@ class Harness:
         self.outbound = {}              # Empfänger -> Ticket der TANSS-Mail
         self.outbound_calls = []
         self.origins = {}               # Ticket -> Ursprungsmail
+        self.ticket_mails = {}          # Ticket -> eingegangene Mails
         self.jobs = []
 
         def outbound_ticket(recipients, before, since):
@@ -132,6 +163,8 @@ class Harness:
             ticket_by_message_id=lambda message_id, since:
                 self.by_message_id.get(message_id, 0),
             outbound_ticket=outbound_ticket,
+            inbound_mails_of_ticket=lambda ticket_id, sender:
+                self.ticket_mails.get(ticket_id, []),
             previous_ticket_of_sender=lambda sender, before_id, since:
                 self.previous.get(before_id, 0),
             fetch_origin_mail=lambda ticket_id: self.origins.get(ticket_id,
@@ -829,3 +862,387 @@ def test_prevent_needs_intercept():
 def test_preventing_polls_at_the_poll_interval(tmp_path):
     harness = _preventing(tmp_path, FakeGraph())
     assert harness.guard._pause() == harness.cfg.mail_loop.poll_interval_seconds
+
+
+# -- Auto-Antwort auf die Mail aus einem Ticket ------------------------------
+
+COLLEAGUE_MAIL = "<190526421.404.1797434272120@tanss-openjdk>"
+
+
+def test_ticket_merged_by_the_closer_is_left_alone(tmp_path):
+    """Die Auto-Antwort-Erledigung hat 5001 schon in das Ticket der
+    Kollegin (5050) geführt. Wird doch eine Schleife daraus, gehören die
+    weiteren Tickets dorthin - 5001 gibt es nicht mehr."""
+    harness = Harness(tmp_path, intercept=False)
+    harness.arrive(_row(5001, 1001, reply_to=COLLEAGUE_MAIL))
+    harness.guard.note_merged(5001, 5050)
+    harness.arrive(_row(5002, 1002, reply_to="<best-5001@tanss.abasoft.de>"))
+    harness.run_jobs()
+    assert harness.client.merges == [(5002, 5050)]
+    assert harness.client.comments[0][0] == 5050
+
+
+def test_note_merged_ignores_unwatched_tickets(tmp_path):
+    harness = Harness(tmp_path, intercept=False)
+    harness.guard.note_merged(5001, 5050)
+    assert harness.guard.watches == {}
+
+
+def test_repeat_candidate_is_an_auto_reply_to_a_mail_from_a_ticket():
+    domain = "tanss.abasoft.de"
+    assert repeat_candidate(_message("a", reply_to=COLLEAGUE_MAIL), domain)
+    # Antwort auf eine Eingangsbestätigung: Sache von prevent
+    assert not repeat_candidate(_message("b"), domain)
+    # ohne Bezug, ohne Auto-Antwort-Header
+    assert not repeat_candidate(_message("c", reply_to=""), domain)
+    assert not repeat_candidate(
+        _message("d", reply_to=COLLEAGUE_MAIL, automatic=False), domain)
+
+
+def test_repeated_reply_already_at_the_ticket_is_deleted(tmp_path, caplog):
+    """Wie praxis-waldbrunn am 15. und 16.12.: Die Kollegin schrieb ein
+    zweites Mal aus #252857, die Praxis-Info kam noch einmal."""
+    graph = FakeGraph([_message("AAA", reply_to=COLLEAGUE_MAIL,
+                                subject="Info Emailbearbeitung")])
+    harness = _preventing(tmp_path, graph)
+    harness.outbound[SENDER] = 5050
+    harness.ticket_mails[5050] = [{"subject": "Info Emailbearbeitung",
+                                   "text": TEXT}]
+    with caplog.at_level("INFO", logger="tanss_triage.mail_loop"):
+        harness.guard.poll_mailbox()
+    assert graph.deleted == ["AAA"]
+    assert "dieselbe hängt schon an Ticket 5050" in caplog.text
+    # eine Stunde zurück - Mailserver halten Auto-Antworten auf
+    recipients, before, since = harness.outbound_calls[0]
+    assert recipients == [SENDER] and before - since == 3600
+
+
+def test_first_reply_and_different_replies_stay(tmp_path):
+    first = _message("AAA", reply_to=COLLEAGUE_MAIL)
+    other = _message("BBB", reply_to=COLLEAGUE_MAIL, subject="Abwesenheit",
+                     text="Ich bin ab Montag wieder im Haus.")
+    nobody = _message("CCC", reply_to=COLLEAGUE_MAIL,
+                      sender="info@andere-praxis.example")
+    graph = FakeGraph([first, other, nobody])
+    harness = _preventing(tmp_path, graph)
+    harness.outbound[SENDER] = 5050
+    harness.guard.poll_mailbox()
+    assert graph.deleted == []          # noch nichts am Ticket
+    harness.ticket_mails[5050] = [{"subject": "Ihre Anfrage", "text": TEXT}]
+    harness.guard._handled.clear()
+    harness.guard.poll_mailbox()
+    assert graph.deleted == ["AAA"]     # nur die gleichlautende
+
+
+def test_repeats_are_only_deleted_with_prevent(tmp_path):
+    graph = FakeGraph([_message("AAA", reply_to=COLLEAGUE_MAIL)])
+    harness = Harness(tmp_path, graph=graph)
+    harness.outbound[SENDER] = 5050
+    harness.ticket_mails[5050] = [{"subject": "Ihre Anfrage", "text": TEXT}]
+    harness.guard.poll_mailbox()
+    assert graph.deleted == [] and graph.listed == []
+
+
+def test_closer_faster_than_the_guard_still_starts_a_watch(tmp_path):
+    """Die Erledigung führte 5001 zusammen, bevor die Wache es sah. Die
+    Antwort auf die Eingangsbestätigung von 5001 wird trotzdem abgefangen
+    - und der Hinweis steht im Ticket der Kollegin."""
+    graph = FakeGraph([
+        _message("AAA", reply_to="<best-5001@tanss.abasoft.de>")])
+    harness = Harness(tmp_path, graph=graph)
+    mail = _row(5001, 1001, reply_to=COLLEAGUE_MAIL)
+    del mail["ticket_id"], mail["created"]
+    harness.guard.note_merged(5001, 5050, mail)
+    assert SENDER in harness.guard.watches
+    harness.guard.poll_mailbox()
+    harness.run_jobs()
+    assert graph.deleted == ["AAA"]
+    assert harness.client.merges == []
+    assert [comment[0] for comment in harness.client.comments] == [5050]
+    # ein zweiter Hinweis derselben Mail ändert nichts
+    harness.guard.note_merged(5001, 5050, mail)
+    assert harness.guard.watches[SENDER].tickets == [5001]
+
+
+# -- Sammelticket ------------------------------------------------------------
+
+def _colleague_loop(harness):
+    """Eine Kollegin schrieb aus 5050; die Antworten der Praxis erzeugen
+    5001, 5002 und 5003."""
+    harness.outbound[SENDER] = 5050
+    harness.origins[5050] = _row(5050, 1005, headers={},
+                                 sender="support@abasoft.de",
+                                 subject="Ihr Drucker",
+                                 text="Wir haben den Treiber getauscht.")
+    harness.arrive(_row(5001, 1001), _row(5002, 1002))
+    harness.run_jobs()
+    harness.arrive(_row(5003, 1003))
+    harness.run_jobs()
+
+
+def _labelled(client):
+    """(Ticket, Betreff) der Tickets, die zum Sammelticket wurden."""
+    return [(ticket_id, update["title"])
+            for ticket_id, update in client.updates]
+
+
+def test_collection_ticket_keeps_the_real_ticket_clean(tmp_path, caplog):
+    """Wie #262635 am 15.12.: Das Ticket des Kunden bekam 58 Mails. Jetzt
+    bleibt dort eine Auto-Antwort; das nächste Schleifenticket wird zum
+    Sammelticket, der Rest geht dort hinein. Angelegt wird nichts."""
+    harness = Harness(tmp_path, intercept=False, collect=True)
+    with caplog.at_level("INFO", logger="tanss_triage.mail_loop"):
+        _colleague_loop(harness)
+    client = harness.client
+    assert client.merges == [(5001, 5050), (5003, 5002)]
+    assert not hasattr(client, "create_ticket")
+    # klar benannt und getaggt - Status, Zuweisung und Firma bleiben
+    assert _labelled(client) == [
+        (5002, "Mailschleifen-Sammelticket %s - akuter Handlungsbedarf"
+         % SENDER)]
+    update = client.updates[0][1]
+    assert update["content"].startswith("Von TANSS-Triage zum Sammelticket")
+    assert "AKUTER HANDLUNGSBEDARF" in update["content"]
+    assert "#5050" in update["content"]
+    assert update["content"].endswith(
+        "--- Text der automatischen Antwort ---\n" + TEXT)
+    assert update["statusId"] == 1 and update["assignedToEmployeeId"] == 0
+    assert update["companyId"] == 369
+    assert client.tags == [(5002, 54)]
+    # ein Hinweis im Ticket des Kunden, mit Verweis
+    assert [comment[0] for comment in client.comments] == [5050]
+    assert "Sammelticket der Schleife: #5002" in client.comments[0][2]
+    assert ("Ticket 5002 ist jetzt das Sammelticket (Tag Interne-IT)"
+            in caplog.text)
+    # und die anderen Module lassen es in Ruhe - auch nach einem Neustart
+    assert harness.guard.is_collection(5002)
+    assert harness.guard.claim(5002) == "Schleife"
+    restarted = Harness(tmp_path, intercept=False, collect=True)
+    assert restarted.guard.is_collection(5002)
+    assert restarted.guard.claim(5002) == "Schleife"
+    assert restarted.guard.loop_ticket_reason(5002)
+    assert not restarted.guard.is_collection(5050)
+
+
+def test_reply_already_in_the_real_ticket_makes_the_next_the_collection(
+        tmp_path):
+    """Die Auto-Antwort-Erledigung hat 5001 schon ins Ticket der Kollegin
+    geführt - 5002 wird Sammelticket, und das Ticket der Kollegin erfährt
+    davon, obwohl nichts zusammenzuführen war."""
+    harness = Harness(tmp_path, intercept=False, collect=True)
+    harness.outbound[SENDER] = 5050
+    harness.arrive(_row(5001, 1001, reply_to=COLLEAGUE_MAIL))
+    harness.guard.note_merged(5001, 5050)
+    harness.arrive(_row(5002, 1002))
+    harness.run_jobs()
+    assert harness.client.merges == []
+    assert harness.guard.is_collection(5002)
+    assert [comment[0] for comment in harness.client.comments] == [5050]
+    assert "Sammelticket der Schleife: #5002" in harness.client.comments[0][2]
+    harness.arrive(_row(5003, 1003))
+    harness.run_jobs()
+    assert harness.client.merges == [(5003, 5002)]
+    # dasselbe, wenn die Wache es nur aus der Datenbank weiß
+    (tmp_path / "db").mkdir()
+    harness = Harness(tmp_path / "db", intercept=False, collect=True)
+    harness.outbound[SENDER] = 5050
+    harness.origins[5050] = _row(5050, 1005, headers={},
+                                 sender="support@abasoft.de")
+    harness.ticket_mails[5050] = [{"subject": "Ihre Anfrage", "text": TEXT}]
+    harness.arrive(_row(5001, 1001), _row(5002, 1002))
+    harness.run_jobs()
+    assert harness.guard.is_collection(5001)
+    assert harness.client.merges == [(5002, 5001)]
+
+
+def test_auto_reply_original_becomes_the_collection(tmp_path, caplog):
+    """Wie #262699 (lohr-urologe): Niemand, den wir kennen, löste die
+    Schleife aus - das erste Schleifenticket ist das Originalticket und
+    wird selbst zum Sammelticket."""
+    harness = Harness(tmp_path, intercept=False, collect=True)
+    harness.origins[5001] = _row(5001, 1001)
+    with caplog.at_level("INFO", logger="tanss_triage.mail_loop"):
+        harness.arrive(_row(5001, 1001), _row(5002, 1002))
+        harness.run_jobs()
+        harness.arrive(_row(5003, 1003))
+        harness.run_jobs()
+    client = harness.client
+    assert client.merges == [(5002, 5001), (5003, 5001)]
+    assert _labelled(client) == [(5001, build_collection(SENDER)[0])]
+    assert client.updates[0][1]["statusId"] == 1        # Status bleibt
+    assert "#" not in client.updates[0][1]["content"]   # kein anderes Ticket
+    assert client.tags == [(5001, 54)]
+    assert harness.guard.is_collection(5001)
+    assert "Ticket 5001 ist jetzt das Sammelticket" in caplog.text
+
+
+def test_revived_loop_reuses_its_collection(tmp_path):
+    harness = Harness(tmp_path, intercept=False, collect=True)
+    _colleague_loop(harness)
+    harness.now += 11 * 60
+    harness.guard.expire()
+    harness.client.merges.clear()
+    harness.outbound.clear()            # die Kollegin schrieb nicht erneut
+    harness.now += 20 * 60
+    created = harness.now
+    harness.arrive(_row(5010, 1010, created=created))
+    harness.now += 60
+    harness.arrive(_row(5011, 1011, created=created + 60))
+    harness.run_jobs()
+    assert harness.client.merges == [(5010, 5002), (5011, 5002)]
+    assert _labelled(harness.client) == [
+        (5002, build_collection(SENDER)[0])]            # nur das eine Mal
+
+
+def test_unfit_loop_ticket_goes_to_the_original(tmp_path, caplog):
+    """5002 lässt sich nicht lesen: Es geht wie früher ins Ticket der
+    Kollegin, und 5003 wird Sammelticket."""
+    harness = Harness(tmp_path, intercept=False, collect=True)
+    harness.client.unreadable.add(5002)
+    _colleague_loop(harness)
+    assert harness.client.merges == [(5001, 5050), (5002, 5050)]
+    assert harness.guard.is_collection(5003)
+    assert not harness.guard.is_collection(5002)
+    assert "Ticket 5002 nicht lesbar" in caplog.text
+
+
+def test_collection_without_label_still_collects(tmp_path, caplog):
+    """TANSS lehnt das Umbenennen ab: Gesammelt wird trotzdem dort."""
+    error = TanssApiError("PUT -> HTTP 500", status=500)
+    harness = Harness(tmp_path, intercept=False, collect=True,
+                      client=FakeClient(update_error=error))
+    _colleague_loop(harness)
+    assert harness.client.merges == [(5001, 5050), (5003, 5002)]
+    assert harness.guard.is_collection(5002)
+    assert "ließ sich nicht als Sammelticket kennzeichnen" in caplog.text
+
+
+def test_collection_gets_a_company_if_it_has_none(tmp_path):
+    harness = Harness(tmp_path, intercept=False, collect=True)
+    harness.client.companies[5002] = 0
+    _colleague_loop(harness)
+    assert harness.client.updates[0][1]["companyId"] == 100000
+
+
+def test_collection_needs_merging_and_can_be_switched_off(tmp_path):
+    harness = Harness(tmp_path, intercept=False, collect=True)
+    harness.cfg.mail_loop.merge = False
+    _colleague_loop(harness)
+    assert harness.client.updates == [] and harness.client.merges == []
+    (tmp_path / "off").mkdir()
+    harness = Harness(tmp_path / "off", intercept=False)
+    _colleague_loop(harness)
+    assert harness.client.updates == [] and harness.client.tags == []
+    assert harness.client.merges == [(5001, 5050), (5002, 5050),
+                                     (5003, 5050)]
+
+
+def test_dry_run_changes_no_ticket(tmp_path, caplog):
+    harness = Harness(tmp_path, intercept=False, collect=True, dry_run=True)
+    with caplog.at_level("INFO", logger="tanss_triage.mail_loop"):
+        _colleague_loop(harness)
+    client = harness.client
+    assert client.updates == [] and client.tags == [] and client.merges == []
+    assert not harness.guard.is_collection(5002)
+    assert "Ticket 5001 würde in #5050 zusammengeführt" in caplog.text
+    assert "Ticket 5002 würde zum Sammelticket" in caplog.text
+    assert "Ticket 5003 würde in #5002 zusammengeführt" in caplog.text
+
+
+def test_later_notices_go_to_the_collection(tmp_path):
+    """Mit Postfach: Der erste Hinweis steht im Ticket des Kunden, jeder
+    weitere im Sammelticket."""
+    graph = FakeGraph()
+    harness = Harness(tmp_path, graph=graph, collect=True)
+    harness.outbound[SENDER] = 5050
+    harness.origins[5050] = _row(5050, 1005, headers={},
+                                 sender="support@abasoft.de")
+    harness.arrive(_row(5001, 1001), _row(5002, 1002))
+    harness.run_jobs()
+    graph.messages.append(_message("AAA"))
+    harness.guard.poll_mailbox()
+    harness.run_jobs()
+    assert graph.deleted == ["AAA"]
+    assert [comment[0] for comment in harness.client.comments] == [5050, 5002]
+
+
+def test_build_collection_names_the_real_ticket():
+    title, content = build_collection("info@praxis.example", 5050)
+    assert title.startswith("Mailschleifen-Sammelticket info@praxis.example")
+    assert title.endswith("akuter Handlungsbedarf")
+    assert "#5050" in content and "keine Leistung" in content
+    assert "#" not in build_collection("info@praxis.example")[1]
+
+
+def test_single_loop_ticket_needs_no_collection(tmp_path):
+    """Die Wache fängt die zweite Antwort im Postfach ab: Nur 5001 ist
+    zusammenzuführen, und das bleibt im Ticket der Kollegin."""
+    graph = FakeGraph()
+    harness = Harness(tmp_path, graph=graph, collect=True)
+    harness.outbound[SENDER] = 5050
+    harness.origins[5050] = _row(5050, 1005, headers={},
+                                 sender="support@abasoft.de")
+    harness.arrive(_row(5001, 1001))
+    graph.messages.append(_message("AAA"))
+    harness.guard.poll_mailbox()
+    harness.run_jobs()
+    assert graph.deleted == ["AAA"]
+    assert harness.client.merges == [(5001, 5050)]
+    assert harness.client.updates == [] and harness.client.tags == []
+    assert "Sammelticket" not in harness.client.comments[0][2]
+    # TANSS ist beim nächsten Mal schneller: jetzt wird 5002 Sammelticket,
+    # und das Ticket der Kollegin erfährt davon - einmal.
+    harness.arrive(_row(5002, 1002))
+    harness.run_jobs()
+    harness.arrive(_row(5003, 1003))
+    harness.run_jobs()
+    assert harness.client.merges == [(5001, 5050), (5003, 5002)]
+    assert [comment[0] for comment in harness.client.comments] == [
+        5050, 5050, 5002]
+    assert "Sammelticket der Schleife: #5002" in harness.client.comments[1][2]
+
+
+def test_closed_auto_reply_original_is_not_the_collection(tmp_path):
+    """Das erste Schleifenticket ist schon erledigt (jemand hat es
+    geschlossen): Umbenennen ließe TANSS nicht zu, und "offen" wäre es
+    auch nicht - das nächste Schleifenticket wird Sammelticket."""
+    harness = Harness(tmp_path, intercept=False, collect=True)
+    harness.origins[5001] = _row(5001, 1001)
+    harness.client.statuses[5001] = 1000
+    harness.arrive(_row(5001, 1001), _row(5002, 1002))
+    harness.run_jobs()
+    assert harness.client.merges == []
+    assert _labelled(harness.client) == [
+        (5002, build_collection(SENDER)[0])]
+    assert harness.guard.is_collection(5002)
+    assert not harness.guard.is_collection(5001)
+    harness.arrive(_row(5003, 1003))
+    harness.run_jobs()
+    assert harness.client.merges == [(5003, 5002)]
+
+
+def test_mail_at_the_collection_starts_no_watch(tmp_path):
+    """Nach einem Neustart sieht die Wache die letzten Mails noch einmal;
+    die erste Mail des Sammeltickets ist eine Schleifenmail."""
+    harness = Harness(tmp_path, intercept=False, collect=True)
+    _colleague_loop(harness)
+    restarted = Harness(tmp_path, intercept=False, collect=True)
+    restarted.arrive(_row(5002, 1002))
+    assert restarted.guard.watches == {}
+    restarted.arrive(_row(5020, 1020))
+    assert list(restarted.guard.watches) == [SENDER]
+
+
+def test_remembered_collection_survives_a_quiet_revival(tmp_path):
+    """Die Schleife lebt auf, die Wache fängt aber alles ab - das
+    Sammelticket bleibt für das nächste Mal vermerkt."""
+    harness = Harness(tmp_path, intercept=False, collect=True)
+    _colleague_loop(harness)
+    harness.now += 11 * 60
+    harness.guard.expire()
+    harness.outbound.clear()
+    harness.now += 20 * 60
+    harness.arrive(_row(5010, 1010, created=harness.now))
+    harness.now += 11 * 60
+    harness.guard.expire()              # blieb bei der einen Antwort
+    assert harness.guard._remembered(SENDER, harness.now)[2] == 5002
