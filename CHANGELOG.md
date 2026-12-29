@@ -5,7 +5,7 @@ Alle nennenswerten Änderungen an TANSS-Triage stehen in dieser Datei.
 Das Format folgt [Keep a Changelog](https://keepachangelog.com/de/1.1.0/),
 die Versionierung folgt [SemVer](https://semver.org/lang/de/) (x.y.z).
 
-## [Unveröffentlicht]
+## [0.15.0] - 2026-12-29
 
 ### Geändert
 
