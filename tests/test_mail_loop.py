@@ -12,7 +12,7 @@ Beschreibung: Prüft die Mailschleifen-Wache: Beginn einer Wache (Header
               erfundenen Adressen und Texten. Dazu der Betrieb ohne
               Postfach (nur erkennen und zusammenführen) und eine Praxis,
               deren zwei Adressen einander antworten.
-Letzte Änderung: 2026-12-16
+Letzte Änderung: 2026-12-23
 """
 
 from types import SimpleNamespace
@@ -21,9 +21,10 @@ from tanss_triage.config import Config
 from tanss_triage.graph import GraphError
 from tanss_triage.mail_loop import (CURSOR, NOTICE_NOT_STOPPED, NOTICE_TITLE,
                                     PREVENT_REASON, prevent_reason,
-                                    SKIP_REASON, MailLoopGuard,
-                                    belongs_to_loop, build_collection,
-                                    build_notice, repeat_candidate)
+                                    SKIP_REASON, TO_CONFIRMATION, TO_OTHER,
+                                    MailLoopGuard, belongs_to_loop,
+                                    build_collection, build_notice,
+                                    reference_kind, repeat_candidate)
 from tanss_triage.state import State
 from tanss_triage.tanss_client import TanssApiError
 
@@ -35,8 +36,12 @@ TEXT = ("Vielen Dank für Ihre Nachricht. Unsere Praxis ist vom 23.11. bis "
         "an die Vertretung. Ihr Praxisteam")
 
 
-def _row(ticket_id, mail_id, created=NOW, sender=SENDER, headers=VACATION,
+def _row(ticket_id, mail_id, created=None, sender=SENDER, headers=VACATION,
          subject="Ihre Anfrage", text=TEXT, reply_to=""):
+    """Eine Mail, die ein Ticket erzeugte - ohne Angabe eine Runde der
+    Schleife (eine Minute) nach der vorigen Mail-ID."""
+    if created is None:
+        created = NOW + 60 * max(0, mail_id - 1001)
     headers = dict(headers or {})
     if reply_to:
         headers["in-reply-to"] = reply_to
@@ -294,8 +299,38 @@ def test_repeated_similar_mail_without_header_starts_a_watch(tmp_path):
     harness.arrive(_row(5002, 1002, created=NOW + 60, headers={},
                         text=TEXT + " Gesendet um 10:27 Uhr."))
     watch = harness.guard.watches[SENDER]
-    assert watch.tickets == [5001, 5002] and watch.confirmed
-    assert len(harness.jobs) == 1
+    assert watch.tickets == [5001, 5002]
+    # Zweimal dasselbe schickt auch ein Mensch - erst die dritte zählt.
+    assert not watch.confirmed and harness.jobs == []
+    harness.now += 60
+    harness.arrive(_row(5003, 1003, headers={},
+                        text=TEXT + " Gesendet um 10:28 Uhr."))
+    assert watch.confirmed and len(harness.jobs) == 1
+
+
+def test_customer_sending_a_mail_twice_is_no_loop(tmp_path):
+    """Wie "Unterzeichneter Wartungsvertrag" am 16.07.2026: zweimal
+    dieselbe Mail, beim zweiten Mal mit Anhang."""
+    harness = Harness(tmp_path, collect=True)
+    harness.arrive(_row(5001, 1001, headers={}, subject="Wartungsvertrag",
+                        text="Anbei der unterzeichnete Vertrag."))
+    harness.now += 180
+    harness.arrive(_row(5002, 1004, headers={}, subject="Wartungsvertrag",
+                        text="Anbei der unterzeichnete Vertrag."))
+    harness.now += 11 * 60
+    harness.guard.expire()
+    harness.run_jobs()
+    assert harness.client.merges == [] and harness.client.updates == []
+    assert harness.client.comments == []
+
+
+def test_similar_mails_of_one_fetch_start_no_watch(tmp_path):
+    """Nach einem Mailstau holt TANSS alles auf einmal ab (18.09.2026) -
+    eine Schleife braucht einen Abruf je Runde."""
+    harness = Harness(tmp_path)
+    harness.arrive(*(_row(5001 + step, 1001 + step, created=NOW + step,
+                          headers={}) for step in range(4)))
+    assert harness.guard.watches == {} and harness.jobs == []
 
 
 def test_same_mail_delivered_twice_is_no_repetition(tmp_path):
@@ -310,7 +345,7 @@ def test_similar_mail_after_the_window_starts_no_watch(tmp_path):
     harness = Harness(tmp_path)
     harness.arrive(_row(5001, 1001, headers={}))
     harness.now += 3600
-    harness.arrive(_row(5002, 1002, headers={}))
+    harness.arrive(_row(5002, 1002, created=harness.now, headers={}))
     assert harness.guard.watches == {}
 
 
@@ -467,10 +502,10 @@ def test_loop_tickets_are_merged_into_the_original(tmp_path):
 
     assert harness.client.merges == [(5001, 5000), (5002, 5000)]
     assert graph.deleted == ["AAA"]
-    assert [comment[0] for comment in harness.client.comments] == [5000, 5000]
-    first, second = (comment[2] for comment in harness.client.comments)
-    assert "Zusammengeführt: #5001, #5002" in first
-    assert "Abgefangen" in second and "Zusammengeführt" not in second
+    # Der Worker kam erst danach dran: ein Kommentar für beides
+    (ticket_id, _, body, _), = harness.client.comments
+    assert ticket_id == 5000
+    assert "Zusammengeführt: #5001, #5002" in body and "Abgefangen" in body
 
 
 def test_original_is_the_previous_ticket_of_the_sender(tmp_path):
@@ -606,7 +641,8 @@ def test_later_loop_ticket_is_merged_too(tmp_path):
     harness.arrive(_row(5003, 1003))
     harness.run_jobs()
     assert harness.client.merges == [(5002, 5001), (5003, 5001)]
-    assert len(harness.client.comments) == 2
+    # kein Kommentar je weiterem Ticket (#262635 bekam 56)
+    assert len(harness.client.comments) == 1
 
 
 def test_merge_can_be_switched_off(tmp_path):
@@ -833,12 +869,172 @@ def test_without_prevent_nothing_is_read_outside_a_watch(tmp_path):
 def test_auto_reply_to_a_colleague_stays(tmp_path):
     """Eine Kollegin schrieb der Praxis eben aus Ticket 5050 - die
     Abwesenheitsnotiz soll sie sehen."""
-    graph = FakeGraph([_message("AAA")])
+    graph = FakeGraph([_message("AAA", reply_to=COLLEAGUE_MAIL)])
     harness = _preventing(tmp_path, graph)
     harness.outbound[SENDER] = 5050
     harness.guard.poll_mailbox()
     assert graph.deleted == []
-    assert harness.outbound_calls[0][0] == [SENDER]
+    # Die Antwort auf die Eingangsbestätigung danach ist trotzdem eine
+    # Runde: Sie trägt eine andere Message-ID im In-Reply-To.
+    graph.messages.append(_message("BBB"))
+    harness.guard.poll_mailbox()
+    assert graph.deleted == ["BBB"]
+
+
+def test_reply_with_a_borrowed_message_id_is_deleted(tmp_path):
+    """Der Autoresponder von Confixx setzt kein In-Reply-To, übernimmt aber
+    die Message-ID der Bestätigung - auch zweimal dieselbe, dann kennt TANSS sie schon."""
+    borrowed = "<80OtCmsFIBCnf0cBEwL9cL67a6Dzh086@tanss.abasoft.de>"
+    message = dict(_message("AAA", reply_to="", message_id=borrowed),
+                   headers={"precedence": "junk"})
+    assert prevent_reason(message, "tanss.abasoft.de") == PREVENT_REASON
+    graph = FakeGraph([message])
+    harness = _preventing(tmp_path, graph)
+    harness.known.add(borrowed)
+    harness.guard.poll_mailbox()
+    assert graph.deleted == ["AAA"]
+
+
+def test_reference_kind_tells_confirmations_from_colleagues():
+    domain = "tanss.abasoft.de"
+    assert reference_kind({"in-reply-to": "<a@TANSS.abasoft.de>"},
+                          domain) == TO_CONFIRMATION
+    assert reference_kind({"in-reply-to": COLLEAGUE_MAIL},
+                          domain) == TO_OTHER
+    assert reference_kind({"message-id": "<a@tanss.abasoft.de>"},
+                          domain) == TO_CONFIRMATION
+    assert reference_kind({"message-id": "<a@gmx.net>"}, domain) == ""
+    # ohne bekannte Domäne lässt sich nichts unterscheiden
+    assert reference_kind({"in-reply-to": COLLEAGUE_MAIL}, "") == ""
+
+
+def test_two_absent_people_answering_one_mail_are_no_loop(tmp_path):
+    """#262408 am 22.12.2026: Eine Kollegin schreibt zwei Personen, beide
+    sind im Urlaub. Das wurde ein "Mailschleifen-Sammelticket"."""
+    harness = Harness(tmp_path, collect=True)
+    harness.outbound[SENDER] = 5050
+    harness.arrive(
+        _row(5001, 1001, reply_to=COLLEAGUE_MAIL),
+        _row(5002, 1002, created=NOW, sender="f.muster@praxis.example",
+             subject="Abwesenheit", text="Bin ab 4.1. wieder da.",
+             reply_to=COLLEAGUE_MAIL))
+    watch = harness.guard.watches[SENDER]
+    assert watch.tickets == [5001, 5002] and not watch.confirmed
+    assert harness.jobs == []
+    assert harness.guard.claim(5002) == "beobachtet"    # noch keine Schleife
+
+
+def test_first_replies_go_to_the_real_ticket_without_collection(tmp_path):
+    """#261188 am 22.12.2026: Zwei Adressen antworten auf die Mail einer
+    Kollegin, die Antworten auf die Bestätigungen fängt die Wache ab - ein
+    Hinweis im Ticket, kein Sammelticket."""
+    graph = FakeGraph()
+    harness = Harness(tmp_path, graph=graph, collect=True)
+    harness.outbound[SENDER] = 5050
+    harness.origins[5050] = _row(5050, 900, headers={},
+                                 sender="kunde@praxis.example")
+    second = "rezeption@praxis-beispiel.example"
+    harness.arrive(
+        _row(5001, 1001, reply_to=COLLEAGUE_MAIL),
+        _row(5002, 1002, created=NOW, sender=second, subject="Rezepte",
+             text="Rezepte bitte telefonisch.", reply_to=COLLEAGUE_MAIL))
+    graph.messages = [_message("AAA"), _message("BBB", sender=second)]
+    harness.guard.poll_mailbox()
+    harness.run_jobs()
+    assert sorted(graph.deleted) == ["AAA", "BBB"]
+    assert harness.client.merges == [(5001, 5050), (5002, 5050)]
+    assert harness.client.updates == [] and harness.client.tags == []
+    (ticket_id, _, body, _), = harness.client.comments
+    assert ticket_id == 5050 and body.count("\n- ") == 2
+
+
+def test_reply_to_a_mail_from_another_ticket_is_no_round(tmp_path):
+    """Zwei Kolleginnen schreiben derselben Praxis aus zwei Tickets: zwei
+    Abwesenheitsnotizen, aber keine Schleife."""
+    graph = FakeGraph()
+    harness = Harness(tmp_path, graph=graph, collect=True)
+    harness.arrive(_row(5001, 1001, reply_to=COLLEAGUE_MAIL))
+    harness.arrive(_row(5002, 1002, reply_to="<7.8.9@tanss-openjdk>"))
+    watch = harness.guard.watches[SENDER]
+    assert watch.tickets == [5001] and harness.jobs == []
+    assert harness.guard.claim(5002) == ""      # Sache der Erledigung
+    # dieselbe Antwort im Postfach bleibt ebenfalls liegen
+    graph.messages = [_message("AAA", reply_to="<9.9.9@tanss-openjdk>")]
+    harness.guard.poll_mailbox()
+    assert graph.deleted == []
+
+
+def test_wrong_references_do_not_hide_a_loop(tmp_path):
+    """Setzt ein Autoresponder ein unbrauchbares In-Reply-To, sähe jede
+    Runde wie eine Antwort auf eine andere Mail aus."""
+    harness = Harness(tmp_path)
+    for step in range(6):
+        harness.now = NOW + 60 * step
+        harness.arrive(_row(5001 + step, 1001 + step,
+                            reply_to="<%d@praxis-pc>" % step))
+    assert harness.guard.watches[SENDER].confirmed
+
+
+def test_old_replies_after_a_restart_are_no_running_loop(tmp_path):
+    """#262994 am 17.12.2026: Nach einem Neustart begann für eine Antwort
+    vom Vorabend eine Wache. Zwei davon wären eine Schleife gewesen."""
+    harness = Harness(tmp_path)
+    harness.now = NOW + 10 * 3600
+    harness.arrive(_row(5001, 1001, created=NOW),
+                   _row(5002, 1002, created=NOW + 2 * 3600))
+    harness.guard.expire()
+    assert harness.guard.watches == {} and harness.jobs == []
+
+
+def test_slow_loop_is_recognised_at_the_third_round(tmp_path, caplog):
+    """Der Mailserver des Kunden braucht 13 Minuten - länger als eine
+    Wache."""
+    graph = FakeGraph()
+    harness = Harness(tmp_path, graph=graph)
+    with caplog.at_level("INFO", logger="tanss_triage.mail_loop"):
+        for step in range(3):
+            harness.now = NOW + 780 * step
+            harness.previous[5001 + step] = 5000 + step if step else 0
+            harness.guard.expire()
+            harness.arrive(_row(5001 + step, 1001 + step,
+                                created=harness.now))
+    watch = harness.guard.watches[SENDER]
+    assert watch.confirmed and watch.expires - harness.now == 2 * 780
+    assert "dritte automatische Antwort in Folge" in caplog.text
+    harness.now += 780
+    graph.messages = [_message("AAA", received=harness.now)]
+    harness.guard.expire()
+    harness.guard.poll_mailbox()
+    assert graph.deleted == ["AAA"]
+
+
+def test_replies_to_three_contacts_are_no_slow_loop(tmp_path):
+    """Dreimal schrieb jemand dazwischen - das erklärt die Antworten."""
+    harness = Harness(tmp_path)
+    harness.outbound[SENDER] = 5050
+    for step in range(3):
+        harness.now = NOW + 3600 * step
+        harness.guard.expire()
+        harness.arrive(_row(5001 + step, 1001 + step, created=harness.now))
+    assert not harness.guard.watches[SENDER].confirmed
+
+
+def test_refused_delete_is_reported_once(tmp_path, caplog):
+    """Am 15.12.2026 fehlte das Schreibrecht: 566 Warnungen im Journal,
+    56 Kommentare an #262635."""
+    graph = FakeGraph([_message("AAA")],
+                      delete_error=GraphError("verweigert", status=403))
+    harness = Harness(tmp_path, graph=graph)
+    harness.arrive(_row(5001, 1001))
+    with caplog.at_level("WARNING", logger="tanss_triage.mail_loop"):
+        for step in range(1, 5):
+            harness.guard.poll_mailbox()
+            harness.now = NOW + 60 * step
+            harness.arrive(_row(5001 + step, 1001 + step))
+            harness.run_jobs()
+    assert caplog.text.count("ließ sich nicht löschen") == 1
+    (_, _, body, _), = harness.client.comments
+    assert NOTICE_NOT_STOPPED in body
 
 
 def test_prevent_skips_what_tanss_already_has_and_own_senders(tmp_path):
@@ -861,7 +1057,13 @@ def test_prevent_needs_intercept():
 
 def test_preventing_polls_at_the_poll_interval(tmp_path):
     harness = _preventing(tmp_path, FakeGraph())
-    assert harness.guard._pause() == harness.cfg.mail_loop.poll_interval_seconds
+    settings = harness.cfg.mail_loop
+    assert harness.guard._pause() == settings.poll_interval_seconds
+    # während einer Wache viel öfter, und nie im festen Takt
+    harness.arrive(_row(5001, 1001))
+    pauses = {harness.guard._pause() for _ in range(20)}
+    assert len(pauses) > 1
+    assert all(0 < pause <= settings.watch_poll_seconds for pause in pauses)
 
 
 # -- Auto-Antwort auf die Mail aus einem Ticket ------------------------------
@@ -900,7 +1102,7 @@ def test_repeat_candidate_is_an_auto_reply_to_a_mail_from_a_ticket():
 
 
 def test_repeated_reply_already_at_the_ticket_is_deleted(tmp_path, caplog):
-    """Wie praxis-waldbrunn am 15. und 16.12.: Die Kollegin schrieb ein
+    """Wie am 15. und 16.12.2026: Die Kollegin schrieb ein
     zweites Mal aus #252857, die Praxis-Info kam noch einmal."""
     graph = FakeGraph([_message("AAA", reply_to=COLLEAGUE_MAIL,
                                 subject="Info Emailbearbeitung")])
@@ -1056,7 +1258,7 @@ def test_reply_already_in_the_real_ticket_makes_the_next_the_collection(
 
 
 def test_auto_reply_original_becomes_the_collection(tmp_path, caplog):
-    """Wie #262699 (lohr-urologe): Niemand, den wir kennen, löste die
+    """Wie #262699: Niemand, den wir kennen, löste die
     Schleife aus - das erste Schleifenticket ist das Originalticket und
     wird selbst zum Sammelticket."""
     harness = Harness(tmp_path, intercept=False, collect=True)
@@ -1198,7 +1400,7 @@ def test_single_loop_ticket_needs_no_collection(tmp_path):
     harness.run_jobs()
     assert harness.client.merges == [(5001, 5050), (5003, 5002)]
     assert [comment[0] for comment in harness.client.comments] == [
-        5050, 5050, 5002]
+        5050, 5050]
     assert "Sammelticket der Schleife: #5002" in harness.client.comments[1][2]
 
 

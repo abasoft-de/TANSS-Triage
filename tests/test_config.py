@@ -4,7 +4,7 @@ Usage: pytest tests/test_config.py
 Autor: SO, (c) abasoft GmbH 2026-09-10
 Datei: test_config.py
 Beschreibung: Prüft Laden, Defaults und Validierung der Konfiguration.
-Letzte Änderung: 2026-12-15
+Letzte Änderung: 2026-12-23
 """
 
 import os
@@ -228,6 +228,11 @@ def test_mailbox_poll_must_beat_the_tanss_fetch(tmp_path):
     assert "höchstens die Hälfte" in "\n".join(cfg.check())
     cfg.mail_loop.tanss_fetch_seconds = 360
     assert cfg.check() == []
+    # Während einer Wache darf es öfter sein, aber nicht beliebig oft
+    assert cfg.mail_loop.watch_poll_seconds == 5
+    for seconds in (1, 60):
+        cfg.mail_loop.watch_poll_seconds = seconds
+        assert "watch_poll_seconds" in "\n".join(cfg.check())
 
 
 def test_version_file_matches_pyproject():

@@ -7,7 +7,7 @@ Beschreibung: Prüft die feste Abteilung (jedes Starface-Ticket landet bei der
               HLE, solange es keine Abteilung hat) und den Praxisausfall -
               vom Parsen der LLM-Antwort bis zum Ticket-Update: Betreff-
               Präfix, Fälligkeit und Deadline jetzt, Tag DRINGEND.
-Letzte Änderung: 2026-09-23
+Letzte Änderung: 2026-12-28
 """
 
 import json
@@ -132,7 +132,7 @@ def test_outage_sets_prefix_and_dates_but_stays_at_hle(tmp_path):
     before = int(time.time())
     client = _run(tmp_path, _answer(praxisausfall=True))
     _, update = client.updates[-1]
-    assert update["title"] == "SERVERAUSFALL !! Server nicht erreichbar"
+    assert update["title"] == "PRAXISAUSFALL !! Server nicht erreichbar"
     assert before <= update["dueDate"] <= int(time.time())
     assert update["deadlineDate"] == update["dueDate"]
     assert update["assignedToDepartmentId"] == 8
@@ -143,13 +143,13 @@ def test_normal_ticket_gets_no_dates(tmp_path):
     client = _run(tmp_path, _answer(praxisausfall=False))
     _, update = client.updates[-1]
     assert "deadlineDate" not in update
-    assert not update["title"].startswith("SERVERAUSFALL")
+    assert not update["title"].startswith("PRAXISAUSFALL")
 
 
 def test_outage_title_stays_within_field_length(tmp_path):
     client = _run(tmp_path, _answer(betreff="Wort " * 25, praxisausfall=True))
     _, update = client.updates[-1]
-    assert update["title"].startswith("SERVERAUSFALL !! ")
+    assert update["title"].startswith("PRAXISAUSFALL !! ")
     assert len(update["title"]) <= MAX_SUBJECT_LENGTH
 
 
@@ -180,7 +180,7 @@ def test_outage_handling_can_be_switched_off(tmp_path):
     cfg.outage.enabled = False
     client = _run(tmp_path, _answer(praxisausfall=True), cfg=cfg)
     _, update = client.updates[-1]
-    assert not update["title"].startswith("SERVERAUSFALL")
+    assert not update["title"].startswith("PRAXISAUSFALL")
     assert "deadlineDate" not in update
     assert client.added_tags == []
 

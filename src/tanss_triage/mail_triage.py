@@ -23,13 +23,13 @@ Beschreibung: Gibt Tickets, die aus einer eingegangenen E-Mail entstanden
               zugewiesen, wählt das LLM die schreibende Person aus den
               Ansprechpartnern der Firma (Melder und Zuweisung).
               Meldet ein Mensch einen Praxisausfall, bekommt das Ticket
-              wie bei Sprachnachrichten das Präfix "SERVERAUSFALL !!",
+              wie bei Sprachnachrichten das Präfix "PRAXISAUSFALL !!",
               Fälligkeit und Deadline sofort und den Tag DRINGEND.
               Erkennt das LLM eine automatische Antwort an Menschen
               (Praxis-Info für Patienten, Abwesenheit) ohne
               Auto-Antwort-Header, merkt es das Ticket zum Schließen vor
               (auto_reply.py).
-Letzte Änderung: 2026-12-10
+Letzte Änderung: 2026-12-28
 """
 
 import logging
@@ -43,13 +43,15 @@ from .contacts import (assign_person, contact_label, contact_name,
 from .duplicates import clean_mail_text, clip_text, compact_form
 from .masking import mask_secrets
 from .mime_text import extract_attachments
+from .outage_mail import SOURCE_MAIL
 from .processor import outage_title, tag_urgent, ticket_url
 from .similarity import is_similar, sender_matches
 from .system_mails import (is_auto_reply, is_automatic, is_system_mail,
                            title_is_mail_subject)
 from .tanss_client import TanssApiError, apply_ticket_update
-from .triage import (OUTAGE_RULES, PERSON_RULES, SUBJECT_RULES,
-                     abbreviation_list, extract_json_object, shorten_subject)
+from .triage import (OUTAGE_RULES, SUBJECT_RULES, abbreviation_list,
+                     description_rules, extract_json_object, shorten_subject,
+                     tidy_description)
 
 LOG = logging.getLogger("tanss_triage.mail_triage")
 
@@ -63,6 +65,27 @@ DETAIL_AUTO_REPLY = "Auto-Antwort (LLM)"
 # Ab dieser Übereinstimmung gilt die Beschreibung noch als der Mailtext.
 CONTENT_MATCH_PERCENT = 90
 STATUS_DONE = 1000
+
+# Aufbau der Beschreibung bei Mails (triage.DESCRIPTION_RULES).
+MAIL_DESCRIPTION = {
+    "tut": "schreibt", "quelle": "die Mail",
+    "person": "Absender", "personin": "Absenderin",
+    "stehen": "im Text stehen",
+    "kontakt": """"Absender: ..." (Name, Funktion),
+   "Rückruf unter: ...", "Telefon: ...", "Arbeitsplatz: ...",
+   "Standort: ...", "Dringlichkeit: ...".""",
+    "bezug": """\
+7. Nennt die Mail Ticketnummern - im Betreff oder Text, etwa
+   "[abasoft-Ticket #257317]" -, steht am Ende die Zeile
+   "Bezug: Ticket #257317" (mehrere durch Komma getrennt).
+""",
+    "inhalt": """\
+- Nur Informationen aus der Mail, nichts erfinden. Grußformeln,
+  Signaturen, Haftungshinweise, Warnbanner und zitierter Mailverlauf
+  fallen weg; was aus dem Verlauf zum Verständnis nötig ist, steht als
+  Stichpunkt unter "Bisher:".
+- Fehlermeldungen, Programm-, Geräte- und Personennamen übernimmst du
+  wörtlich."""}
 
 MAIL_SYSTEM_PROMPT_TEMPLATE = """\
 Du bereitest E-Mail-Tickets in einem IT-Ticketsystem (TANSS) auf. Die
@@ -100,21 +123,7 @@ Betreff-Regeln - so benennt die Hotline ihre Tickets:
 - Ist der Betreff der Mail schon treffend, übernimm ihn im Stil der Regeln -
   ohne "AW:", "WG:", "Fwd:" und ohne Ticketnummern.
 
-Beschreibung:
-- 1-3 Sätze zum Anliegen. Danach, mit einer Leerzeile Abstand, falls
-  vorhanden Zeilen wie "Absender: ...", "Rückruf unter: ...",
-  "Arbeitsplatz: ...", "Dringlichkeit: ...".
-- Nur Informationen aus der Mail, nichts erfinden. Grußformeln,
-  Signaturen, Haftungshinweise, Warnbanner und zitierter Mailverlauf
-  fallen weg; was aus dem Verlauf zum Verständnis nötig ist, fasst du in
-  einem Satz zusammen.
-- Fehlermeldungen, Programm-, Geräte- und Personennamen übernimmst du
-  wörtlich.
-- Nennt die Mail Ticketnummern - im Betreff oder Text, etwa
-  "[abasoft-Ticket #257317]" -, steht am Ende die Zeile
-  "Bezug: Ticket #257317" (mehrere durch Komma getrennt).
-
-%(personen)s
+%(beschreibung)s
 
 Ansprechpartner ("melder_id"):
 - Steht vor dem Text eine Liste "Mögliche Ansprechpartner", setze
@@ -161,13 +170,19 @@ Art der Mail:
 Systemmeldungen - hier gelten statt der Regeln oben diese:
 - "betreff" bleibt leer (""): der Ticketbetreff ist der der Meldung und
   wird nicht geändert.
-- "beschreibung": ein bis zwei Sätze, was welches Gerät meldet und - wenn
-  die Meldung es sagt - was zu tun ist; Messwerte mit Einheit. Danach,
-  mit einer Leerzeile Abstand, soweit die Mail sie nennt, Zeilen wie
-  "Gerät: ..." (Name, Typ/Modell), "Seriennummer: ...", "Schweregrad: ...",
-  "Zeitpunkt: ...", "Verwaltung: ..." (IP oder URL der Verwaltungsoberfläche),
-  "Job: ..." (bei Backups). Zuletzt "Meldung: " mit dem Kern der Meldung
-  wörtlich in der Originalsprache.
+- "beschreibung": dieselbe Form wie oben, mit anderem Inhalt.
+  Kernsatz: was welches Gerät meldet, Messwerte mit Einheit.
+  Stichpunkte, falls die Meldung es sagt: was zu tun ist, bis wann.
+  Statt des Kontaktblocks, nach einer Leerzeile, soweit die Mail sie
+  nennt, die Zeilen "Gerät: ..." (Name, Typ/Modell),
+  "Seriennummer: ...", "Schweregrad: ...", "Zeitpunkt: ...",
+  "Verwaltung: ..." (IP oder URL der Verwaltungsoberfläche), "Job: ..."
+  (bei Backups). "Schweregrad: ..." nur, wenn die Meldung ihn als solchen
+  nennt (Feld wie "Severity", "Priorität", "Schweregrad") - nicht aus
+  einem Wort im Text ableiten.
+  Zuletzt, nach einer Leerzeile, die Zeile "Meldung:" und darunter der
+  Kern der Meldung wörtlich in der Originalsprache - mehrere Meldungen je
+  eine Zeile.
 - Platzhalter wie "- unknown -", "http://www.server.com" oder leere Felder
   lässt du weg, ebenso Anhänge, Kodierungsreste und Werbung.
 
@@ -226,9 +241,9 @@ def build_mail_system_prompt(extra_abbreviations=None):
         "quelle": "die Mail", "ausgeschrieben": "ausschreibt",
         "fallen": "in der Mail stehen",
         "kuerzel": abbreviation_list(extra_abbreviations)}
-    persons = PERSON_RULES % {"person": "Absender", "personin": "Absenderin"}
     return MAIL_SYSTEM_PROMPT_TEMPLATE % {"regeln": rules,
-                                          "personen": persons,
+                                          "beschreibung": description_rules(
+                                              MAIL_DESCRIPTION),
                                           "ausfall": OUTAGE_RULES}
 
 
@@ -277,7 +292,7 @@ def parse_mail_triage(text, system_sender=False, contact_ids=None):
         art = ART_AUTOMATIC
     if art in (ART_AUTOMATIC, ART_AUTO_REPLY):
         return MailTriageResult(art=art, betreff="", beschreibung="")
-    beschreibung = str(data.get("beschreibung") or "").strip()
+    beschreibung = tidy_description(str(data.get("beschreibung") or ""))
     if not beschreibung:
         return None
     if art == ART_SYSTEM:
@@ -305,8 +320,10 @@ class MailTriager:
 
     def __init__(self, cfg, client, llm, state, origin_lookup,
                  clock=time.time, contacts_lookup=None,
-                 schedule_auto_reply=None):
+                 schedule_auto_reply=None, outage_mailer=None):
         self.cfg = cfg
+        # OutageMailer oder None (keine Ausfall-Mail)
+        self.outage_mailer = outage_mailer
         # (ticket_id, Grund) -> merkt eine Auto-Antwort zum Schließen vor
         # (AutoReplyCloser.schedule); ohne bleibt sie einfach liegen.
         self.schedule_auto_reply = schedule_auto_reply
@@ -480,6 +497,13 @@ class MailTriager:
             update["dueDate"] = now
             update["deadlineDate"] = now
             notes.append("Praxisausfall")
+            if self.outage_mailer is not None:
+                # Vor dem Update: Der Alarm soll nicht an TANSS scheitern.
+                self.outage_mailer.notify(
+                    ticket_id, result.betreff, result.beschreibung,
+                    company_id=update.get("companyId"),
+                    employee_id=update.get("remitterId"),
+                    sender=mail.get("sender"), source=SOURCE_MAIL)
         url = ticket_url(self.cfg.tanss.base_url, ticket_id,
                          ticket.get("companyId"))
         if content_free:

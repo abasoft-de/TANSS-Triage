@@ -6,7 +6,7 @@ Datei: test_contacts.py
 Beschreibung: Prüft den Namensabgleich gegen die Ansprechpartner einer
               Firma und die Regel, wann Melder und Zuweisung gesetzt
               werden dürfen.
-Letzte Änderung: 2026-12-04
+Letzte Änderung: 2026-12-23
 """
 
 from tanss_triage.contacts import (LINK_TYPE_COMPANY, LINK_TYPE_EMPLOYEE,
@@ -15,15 +15,15 @@ from tanss_triage.contacts import (LINK_TYPE_COMPANY, LINK_TYPE_EMPLOYEE,
                                    name_words)
 
 CONTACTS = [
-    {"id": 2145, "vorname": "Lea", "nachname": "o'Connor", "funktion": "",
+    {"id": 2145, "vorname": "Lea", "nachname": "o'Muster", "funktion": "",
      "email": ""},
-    {"id": 5166, "vorname": "Matthias", "nachname": "Rozak",
+    {"id": 5166, "vorname": "Max", "nachname": "Testarzt",
      "funktion": "Arzt", "email": "praxis@beispiel.example"},
-    {"id": 7001, "vorname": "Nicole", "nachname": "Schiesser",
+    {"id": 7001, "vorname": "Erika", "nachname": "Beispiel",
      "funktion": "Praxismanagerin", "email": ""},
-    {"id": 7002, "vorname": "Laura", "nachname": "Schiesser",
+    {"id": 7002, "vorname": "Berta", "nachname": "Beispiel",
      "funktion": "MFA", "email": ""},
-    {"id": 7003, "vorname": "", "nachname": "Ruppel-Tröstrum",
+    {"id": 7003, "vorname": "", "nachname": "Müller-Beispiel",
      "funktion": "", "email": ""},
     {"id": 7004, "vorname": "", "nachname": "Meier", "funktion": "",
      "email": ""},
@@ -33,43 +33,43 @@ CONTACTS = [
 
 
 def test_name_words_drop_titles_and_salutation():
-    assert name_words("Dr. Rozak") == {"rozak"}
-    assert name_words("Fr. Dr. med. Ruppel-Tröstrum") == {"ruppel-tröstrum"}
-    assert name_words("Praxis Dr.Oswald") == {"oswald"}
+    assert name_words("Dr. Testarzt") == {"testarzt"}
+    assert name_words("Fr. Dr. med. Müller-Beispiel") == {"müller-beispiel"}
+    assert name_words("Praxis Dr.Muster") == {"muster"}
 
 
 def test_surname_with_title_matches():
-    assert match_contact_by_name("Dr. Rozak", CONTACTS) == 5166
+    assert match_contact_by_name("Dr. Testarzt", CONTACTS) == 5166
 
 
 def test_surname_with_apostrophe_matches():
-    assert match_contact_by_name("Lea O'Connor", CONTACTS) == 2145
+    assert match_contact_by_name("Lea O'Muster", CONTACTS) == 2145
 
 
 def test_first_name_decides_between_same_surnames():
-    assert match_contact_by_name("Schiesser Nicole", CONTACTS) == 7001
-    assert match_contact_by_name("Laura Schiesser", CONTACTS) == 7002
+    assert match_contact_by_name("Beispiel Erika", CONTACTS) == 7001
+    assert match_contact_by_name("Berta Beispiel", CONTACTS) == 7002
 
 
 def test_same_surname_without_first_name_is_ambiguous():
-    assert match_contact_by_name("Schiesser", CONTACTS) is None
+    assert match_contact_by_name("Beispiel", CONTACTS) is None
     assert match_contact_by_name("Fr. Meier", CONTACTS) is None
 
 
 def test_hyphenated_surname_matches():
-    assert match_contact_by_name("Ruppel-Tröstrum", CONTACTS) == 7003
+    assert match_contact_by_name("Müller-Beispiel", CONTACTS) == 7003
 
 
 def test_unknown_or_empty_name_matches_nobody():
-    assert match_contact_by_name("Frau Polizzotto", CONTACTS) is None
+    assert match_contact_by_name("Frau Unbekannt", CONTACTS) is None
     assert match_contact_by_name("", CONTACTS) is None
-    assert match_contact_by_name("Dr. Rozak", []) is None
+    assert match_contact_by_name("Dr. Testarzt", []) is None
 
 
 def test_contact_label_for_the_prompt():
-    assert contact_label(CONTACTS[1]) == ("Matthias Rozak (Arzt), "
+    assert contact_label(CONTACTS[1]) == ("Max Testarzt (Arzt), "
                                           "praxis@beispiel.example")
-    assert contact_label(CONTACTS[0]) == "Lea o'Connor"
+    assert contact_label(CONTACTS[0]) == "Lea o'Muster"
 
 
 def test_person_may_be_assigned_without_or_with_company_link():

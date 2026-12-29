@@ -8,7 +8,7 @@ Beschreibung: Prüft den Textvergleich für Schleifen- und Systemmails:
               Ereignistyp muss unter der Schwelle bleiben, Banner und
               zitierter Verlauf zählen nicht mit, ebenso wenig MIME-Reste
               und base64-Anhänge im Mailtext.
-Letzte Änderung: 2026-12-15
+Letzte Änderung: 2026-12-23
 """
 
 import base64
@@ -65,7 +65,7 @@ def _irmc_mail(message, report):
     return ("--part\nContent-Type: text/plain; charset=\"utf-8\"\n"
             "Content-Transfer-Encoding: quoted-printable\n\n"
             "Message: " + message + "\n Severity: Major\n\n"
-            "  Server Name : RMManager\n  SerialNumber: EWBT011040\n\n"
+            "  Server Name : RMManager\n  SerialNumber: EWXX000001\n\n"
             "--part\nContent-Type: application/octet-stream; "
             "name=\"SystemReport.xml\"\nContent-Transfer-Encoding: base64\n\n"
             + encoded + "--part--\n")
@@ -118,8 +118,8 @@ PRAXIS_REPLY = (
     "bei Ihnen zurück.\n\nIn dringenden medizinischen Fällen wenden Sie "
     "sich bitte telefonisch an uns oder - außerhalb unserer Sprechzeiten - "
     "an den ärztlichen Bereitschaftsdienst unter 116 117 bzw. im Notfall "
-    "an die 112.\n\nVielen Dank für Ihr Verständnis.\nIhre Urologische "
-    "Praxis Dr. Mseddi\n")
+    "an die 112.\n\nVielen Dank für Ihr Verständnis.\nIhre "
+    "Praxis Dr. Muster\n")
 
 
 def test_umlauts_lost_in_tanss_still_match_the_mailbox_copy():

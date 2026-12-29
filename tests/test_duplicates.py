@@ -9,7 +9,7 @@ Beschreibung: Prüft die Duplikat-Erkennung: Betreffvergleich (Stufe 0),
               LLM und Datenbank-Lookups - samt der Fälle, in denen die
               Prüfung offen bleibt (keine Firma, ausgenommene Firma,
               generischer Starface-Betreff).
-Letzte Änderung: 2026-11-30
+Letzte Änderung: 2026-12-23
 """
 
 import json
@@ -29,7 +29,7 @@ from tanss_triage.llm import LlmError
 from tanss_triage.state import State
 from tanss_triage.tanss_client import TanssApiError
 
-STARFACE_SUBJECT = ("Sie haben eine Sprachnachricht von  00497432994360 "
+STARFACE_SUBJECT = ("Sie haben eine Sprachnachricht von  0049711000001 "
                     "in Zentrale Überlauf erhalten")
 
 # Fester "Jetzt"-Zeitpunkt: 26.11.2026 12:00 Ortszeit - über mktime, damit
@@ -72,7 +72,7 @@ def test_exact_title_matches_keep_candidate_order():
 
 
 def test_mentioned_ticket_numbers_match_candidates():
-    candidates = [{"id": 257317, "title": "ePA für Hinrichs Kunden"},
+    candidates = [{"id": 257317, "title": "ePA für neue Kunden"},
                   {"id": 251579, "title": "Neukunde"},
                   {"id": 121210, "title": "Altticket"},
                   {"id": 99614, "title": "Umstellung Zweigpraxis"}]
@@ -81,8 +81,8 @@ def test_mentioned_ticket_numbers_match_candidates():
         return [hit["id"] for hit in mentioned_ticket_matches(
             {"title": title, "content": content}, candidates)]
 
-    assert hits("[abasoft-Ticket #257317] epa in KRB Nachfrage") == [257317]
-    assert hits("Kundennummer 10696, Ticketnummer 251579") == [251579]
+    assert hits("[abasoft-Ticket #257317] epa Nachfrage") == [257317]
+    assert hits("Kundennummer 10000, Ticketnummer 251579") == [251579]
     # auch im (zitierten) Text, mehrere Nennungen in Kandidaten-Reihenfolge
     assert hits("Re: Nachfrage",
                 "wie in Ticket 99614 und\n> Ticket: 257317 besprochen"
@@ -119,7 +119,7 @@ def test_uninformative_services_are_recognized():
     # normale Notizen bleiben, auch wenn das Wort vorkommt
     assert is_informative_service("Automatische Rückantwort, Praxis ist "
                                   "bis 1.12. im Urlaub")
-    assert is_informative_service("Anruf von Fr. Schlappbach\n- Drucker")
+    assert is_informative_service("Anruf von Fr. Beispiel\n- Drucker")
 
 
 def test_select_services_all_when_few():
@@ -222,7 +222,7 @@ def test_clean_mail_text_drops_quoted_history():
 
 def test_clean_transcript_text_drops_our_lines():
     assert clean_transcript_text(
-        "Zuordnung: SAIHIL | Herr Dr. Said (Arzt)\n\nWir brauchen einen "
+        "Zuordnung: MUSTER | Herr Dr. Muster (Arzt)\n\nWir brauchen einen "
         "Techniker.") == "Wir brauchen einen Techniker."
     assert clean_transcript_text("Zuordnung: X\n\n(keine Sprache erkannt)") \
         == ""
@@ -242,8 +242,8 @@ def _voicemail(ticket_id, comment_id, date, text):
 
 
 FORM_MAIL = ("WARNUNG: EXTERNE NACHRICHT - Bitte seien Sie vorsichtig!\n"
-             "Praxis: Kundenkürzel LIEBRE\nName: Frau R.\nNachricht:\n"
-             "Laborwerte werden nicht übernommen, Beispiel Pat 16201.")
+             "Praxis: Kundenkürzel MUSTER\nName: Frau R.\nNachricht:\n"
+             "Laborwerte werden nicht übernommen, Beispiel Pat 12345.")
 
 
 def test_group_messages_filters_and_marks_origin():
@@ -340,7 +340,7 @@ def test_detail_prompt_lists_messages_but_not_origin_mail():
 
 def test_series_points_to_oldest_ticket(tmp_path):
     llm = FakeLlm()
-    title = "WEIKLE-Veeam:[Failed] Backup Policy: Tekathen PC"
+    title = "MUSTER-Veeam:[Failed] Backup Policy: Empfang PC"
     ticket = dict(NEW_TICKET, title=title, created=NOW)
     candidates = [dict(CANDIDATES[0], id=260140 - index, title=title,
                        created=NOW - (index + 1) * HOUR)

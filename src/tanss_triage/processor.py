@@ -18,7 +18,7 @@ Beschreibung: Verarbeitet ein einzelnes Ticket: Audio-Anhänge finden,
               Leere Sprachnachrichten (aufgelegt, nur Piepton) unter einer
               einstellbaren Länge werden mit einer Leistung geschlossen
               und dem Programm selbst zugewiesen.
-Letzte Änderung: 2026-12-14
+Letzte Änderung: 2026-12-23
 """
 
 import logging
@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from . import __version__
 from .assigner import Assignment, decide_assignment
 from .closing import closing_update, support_for
+from .outage_mail import SOURCE_VOICEMAIL
 from .tanss_client import apply_ticket_update, is_closed_ticket_error
 from .triage import EMPTY_TRANSCRIPT_SUBJECT, run_triage, shorten_subject
 
@@ -143,7 +144,7 @@ def extract_phone_number(text):
     Betreff teils doppelt ("von 0157... 0157... in ...") - ein Muster, das
     Leerzeichen in der Nummer erlaubt, würde beide zu einer verschmelzen.
     Erst wenn nichts Zusammenhängendes da ist, sind Trennzeichen (ohne
-    Leerzeichen) erlaubt, etwa 06154/6006-0.
+    Leerzeichen) erlaubt, etwa 0711/00000-0.
     """
     contiguous = re.findall(r"\+?\d{6,}", text or "")
     if contiguous:
@@ -157,8 +158,8 @@ def extract_phone_number(text):
 def normalize_phone_number(number, country_code="49"):
     """Bringt 0049... / +49... auf die nationale Schreibweise 0...
 
-    Starface liefert Anrufernummern international (0049702451366), TANSS
-    pflegt sie überwiegend national (07024/51366) - und der
+    Starface liefert Anrufernummern international (0049711000000), TANSS
+    pflegt sie überwiegend national (0711/000000) - und der
     identify-Endpunkt normalisiert das 0049-Präfix nicht selbst.
     Ausländische Nummern (anderes Präfix) bleiben unverändert.
     """
@@ -259,8 +260,11 @@ class Processor:
 
     def __init__(self, cfg, client, transcriber, llm, state,
                  is_multi_company, mail_attachments_lookup=None,
-                 labels_lookup=None, phone_roles_lookup=None):
+                 labels_lookup=None, phone_roles_lookup=None,
+                 outage_mailer=None):
         self.cfg = cfg
+        # OutageMailer oder None (keine Ausfall-Mail)
+        self.outage_mailer = outage_mailer
         self.client = client
         self.transcriber = transcriber
         self.llm = llm
@@ -358,6 +362,16 @@ class Processor:
         update, update_notes = self._build_update(ticket, bool(starface_mail),
                                                   assignment, triage_result,
                                                   combined_transcript)
+        if (self.outage_mailer is not None
+                and self._is_outage(triage_result, bool(starface_mail))):
+            # Zuerst der Alarm: Er soll auch ankommen, wenn TANSS danach
+            # Kommentar oder Update ablehnt.
+            known = update or ticket
+            self.outage_mailer.notify(
+                ticket_id, triage_result.betreff, triage_result.beschreibung,
+                company_id=known.get("companyId"),
+                employee_id=known.get("remitterId"), phone=caller_number,
+                source=SOURCE_VOICEMAIL)
 
         for source, transcript in transcripts:
             comment_title, comment_body = self._build_comment(

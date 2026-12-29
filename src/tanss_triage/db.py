@@ -18,7 +18,7 @@ Beschreibung: Read-only-Blicke in die TANSS-MariaDB (Zugangsdaten aus
               offenen Tickets eines Systemabsenders und die Suche nach
               Message-IDs (zeitlich eingegrenzt über mails_receivers.sent)
               bzw. nach der letzten Mail an einen Kunden.
-Letzte Änderung: 2026-12-16
+Letzte Änderung: 2026-12-23
 """
 
 import email.utils
@@ -324,7 +324,7 @@ def phone_number_roles(db_cfg, number, company_id):
     Die identify-Antwort sagt nur, WEN TANSS gefunden hat - nicht, ob die
     Nummer die Firmenzentrale ist oder ein eindeutiger persönlicher
     Anschluss. Das klärt dieser Blick in die Datenbank: verglichen werden
-    reine Ziffernfolgen, damit 07024/51366 und 0702451366 gleich sind.
+    reine Ziffernfolgen, damit 0711/000000 und 0711000000 gleich sind.
 
     Liefert (ist_firmennummer, [IDs aktiver Mitarbeiter mit genau dieser
     Nummer]) - oder None, wenn die Datenbank nicht verfügbar ist.
@@ -410,6 +410,29 @@ def fetch_assignment_labels(db_cfg, company_id=None, employee_id=None):
         if rows:
             person = format_person(rows[0])
     return kubez, person
+
+
+def fetch_outage_labels(db_cfg, ticket_id, company_id=None,
+                        employee_id=None):
+    """Angaben für die Ausfall-Mail: kubez, company (voller Name), person
+    und created (Anlagezeit des Tickets) - best-effort, None wenn nicht
+    ermittelbar."""
+    kubez, person = fetch_assignment_labels(db_cfg, company_id, employee_id)
+    labels = {"kubez": kubez, "person": person, "company": None,
+              "created": None}
+    if company_id:
+        rows = _query(db_cfg, "SELECT name FROM firmen WHERE ID = %s",
+                      (company_id,))
+        if rows:
+            # firmen.name ist mehrzeilig: erst der Name, darunter Zusätze
+            # ("Fachärzte für Allgemeinmedizin", "z. Hd. ...")
+            lines = (rows[0].get("name") or "").strip().splitlines()
+            labels["company"] = " ".join(lines[0].split()) if lines else None
+    rows = _query(db_cfg, "SELECT erstelltDatum FROM bug WHERE ID = %s",
+                  (ticket_id,))
+    if rows:
+        labels["created"] = rows[0].get("erstelltDatum")
+    return labels
 
 
 # -- Mail-Tickets: Ursprungsmail, Systemmails, Mailschleifen

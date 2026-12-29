@@ -8,7 +8,7 @@ Beschreibung: Prüft die Bündelung gleichartiger Systemmails: Einordnung
               offenen Tickets, die Fälle ohne Zusammenführung (anderer
               Ereignistyp, automatische Antwort, umbenanntes Ticket, noch
               keine Firma) und dry-run.
-Letzte Änderung: 2026-12-15
+Letzte Änderung: 2026-12-23
 """
 
 from tanss_triage.config import Config
@@ -84,7 +84,7 @@ def test_header_classification():
     assert not is_auto_reply(generated) and is_automatic(generated)
     assert is_auto_reply({"x-autoreply": "yes"})
     assert is_auto_reply({"precedence": "auto_reply"})
-    # Autoresponder einer Praxis (lohr-urologe, 15.12.2026)
+    # Autoresponder einer Praxis (15.12.2026)
     assert is_auto_reply({"precedence": "junk"})
     # Newsletter und fremde Ticketsysteme bleiben draußen
     assert not is_auto_reply({"precedence": "bulk"})

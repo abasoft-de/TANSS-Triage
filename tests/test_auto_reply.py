@@ -10,7 +10,7 @@ Beschreibung: Prüft die Erledigung automatischer Antworten: Erkennen am
               Fälle, in denen das Ticket bleibt, das Urteil
               "autoantwort" der Mail-Triage und das Zusammenführen ins
               Ticket, aus dem dem Absender kurz zuvor geschrieben wurde.
-Letzte Änderung: 2026-12-16
+Letzte Änderung: 2026-12-23
 """
 
 import json
@@ -32,7 +32,7 @@ PATIENT_INFO = ("WARNUNG: EXTERNE NACHRICHT - Bitte seien Sie vorsichtig!\n"
                 "Versichertenkarte gespeichert. Überweisungen liegen nach "
                 "zwei Werktagen zur Abholung bereit.\nMit freundlichen "
                 "Grüßen\nIhr Praxisteam")
-AUTO_REPLY_MAIL = {"mail_id": 950, "sender": "kontakt@praxis-beispiel.de",
+AUTO_REPLY_MAIL = {"mail_id": 950, "sender": "kontakt@praxis-beispiel.example",
                    "subject": "Ihre Mail an die Praxis Beispiel",
                    "text": PATIENT_INFO, "inbound": "Y",
                    "headers": {"auto-submitted": "auto-replied"}}
@@ -120,7 +120,7 @@ def test_notifications_bounces_and_own_senders_are_left_alone(tmp_path):
     for mail in (generated, bounce, bounce_subject, colleague, outbound,
                  UNMARKED_MAIL, {}, None):
         assert closer.header_reason(mail) == ""
-    closer.cfg.system_mails.senders = ["praxis-beispiel.de"]
+    closer.cfg.system_mails.senders = ["praxis-beispiel.example"]
     assert closer.header_reason(AUTO_REPLY_MAIL) == ""
 
 
@@ -128,7 +128,7 @@ def test_bounce_rule():
     assert is_bounce({"sender": "postmaster@example.de", "subject": "x"})
     assert is_bounce({"sender": "a@b.de",
                       "subject": "Delivery Status Notification (Failure)"})
-    assert not is_bounce({"sender": "info@praxis.de",
+    assert not is_bounce({"sender": "info@praxis.example",
                           "subject": "Rückmeldung zu Ihrer E-Mail"})
 
 
@@ -302,14 +302,17 @@ def _guard(tmp_path, enabled=True):
 
 def test_guard_claims_watched_and_loop_tickets(tmp_path):
     guard, jobs = _guard(tmp_path)
-    watch = Watch(sender="kontakt@praxis-beispiel.de", since=0,
+    watch = Watch(sender="kontakt@praxis-beispiel.example", since=0,
                   expires=10 ** 12, first={"ticket_id": 6020})
+    watch.silent = False
     watch.tickets.append(6020)
+    watch.rounds.append(0)
     guard.watches[watch.sender] = watch
     assert guard.claim(6020) == "beobachtet"
     assert guard.claim(6021) == ""
     # zweites Ticket: Schleife bestätigt, beide gehören ihr
     watch.tickets.append(6021)
+    watch.rounds.append(60)
     with guard._lock:
         guard._report(watch)
     assert jobs
@@ -458,7 +461,7 @@ def test_reply_to_a_colleague_is_merged_into_her_ticket_at_once(tmp_path):
             (ticket_id, target, mail["mail_id"])))
     assert closer.consider(6020) is True
     assert client.merges == [(6020, 5050)]
-    assert calls == [(950, "kontakt@praxis-beispiel.de",
+    assert calls == [(950, "kontakt@praxis-beispiel.example",
                       "<190526421.404.1797434272120@tanss-openjdk>")]
     # erledigt, nicht vorgemerkt - und die Wache weiß Bescheid
     assert state.is_done(item_key(6020))

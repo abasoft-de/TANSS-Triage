@@ -13,13 +13,17 @@ Beschreibung: Stoppt Mailschleifen zwischen TANSS und dem Autoresponder
               minutenlang transkribieren). Sie erkennt die Schleife in der
               TANSS-Datenbank - schon die erste automatische Antwort, die
               ein Ticket erzeugt, oder die zweite gleichartige Mail
-              desselben Absenders - und führt die Schleifentickets ins
-              Originalticket zusammen, dort steht ein Hinweis-Kommentar.
-              Dafür genügt die Datenbank.
+              desselben Absenders startet eine Wache - und führt die
+              Schleifentickets ins Originalticket zusammen, dort steht ein
+              Hinweis-Kommentar. Dafür genügt die Datenbank.
+              Eine Schleife ist es erst, wenn eine Auto-Antwort der
+              Eingangsbestätigung von TANSS gilt (reference_kind).
+              Antworten auf die Mail eines Menschen sind keine Runde: Zwei
+              Abwesenheitsnotizen auf dieselbe Mail einer Kollegin
+              (#262408, 22.12.2026) sind keine Mailschleife.
               Mit intercept (und Microsoft Graph) pollt sie außerdem das
-              Postfach, solange eine Wache läuft (poll_interval_seconds,
-              höchstens halb so lang wie der minütliche Abruf von TANSS),
-              und löscht
+              Postfach, solange eine Wache läuft (watch_poll_seconds -
+              viel kürzer als der minütliche Abruf von TANSS), und löscht
               die nächste Schleifenmail, bevor TANSS sie abholt - sie
               landet in "Gelöschte Elemente". Damit bleibt die nächste
               Bestätigung aus und die Schleife endet.
@@ -40,10 +44,11 @@ Beschreibung: Stoppt Mailschleifen zwischen TANSS und dem Autoresponder
               Originalticket zusammengeführt statt in ein neues.
               Die Auto-Antwort-Erledigung (auto_reply.py) fragt über
               claim(), bevor sie ein Ticket schließt: die Wache geht vor.
-Letzte Änderung: 2026-12-16
+Letzte Änderung: 2026-12-23
 """
 
 import logging
+import random
 import re
 import threading
 import time
@@ -88,6 +93,30 @@ PREVENT_LOOKBACK_SECONDS = 5 * 60
 # ein neues anzulegen und zu bestätigen.
 TICKET_NUMBER = re.compile(r"#\s*\d{5,}")
 PREVENT_REASON = "Auto-Antwort auf eine TANSS-Mail"
+# Worauf eine Mail antwortet (reference_kind)
+TO_CONFIRMATION = "Eingangsbestätigung"
+TO_OTHER = "andere Mail"
+# TANSS holt minütlich ab, zwischen zwei Runden einer Schleife liegt also
+# ein Abruf. Tickets, die enger beieinander entstehen, sind ein Schwung.
+ROUND_SECONDS = 20
+# So viele gleichartige Mails ohne Auto-Antwort-Header machen eine
+# Schleife. Zwei schickt auch ein Mensch ("diesmal mit Anhang") - 17 Mal
+# in den fünf Monaten bis zum 23.12.2026.
+SILENT_ROUNDS = 3
+# So viele Antworten eines Absenders auf verschiedene andere Mails nimmt
+# die Wache als Zufall hin. Kommen mehr, stimmt wohl ihr In-Reply-To nicht
+# - dann zählen sie doch als Runden.
+MAX_CONTACTS = 3
+# Älter als das ist ein Ticket beim Erkennen nur nach einem Neustart oder
+# Ausfall - dann gilt seine Anlagezeit, nicht die Uhr.
+STALE_SECONDS = 120
+# Langsame Schleife: Der Mailserver des Kunden braucht länger als eine
+# Wache dauert. Die dritte Auto-Antwort binnen SLOW_LOOP_SECONDS, der
+# weder eine Mail aus TANSS noch ein anderes Ticket des Absenders
+# vorausging, macht die Schleife; die Wache läuft dann zwei Rundenlängen,
+# höchstens SLOW_WATCH_SECONDS.
+SLOW_LOOP_SECONDS = 6 * 3600
+SLOW_WATCH_SECONDS = 2 * 3600
 REPEAT_REASON = "dieselbe Auto-Antwort hängt schon am Ticket"
 
 NOTICE_TITLE = "Mailschleife erkannt"
@@ -139,15 +168,57 @@ class Watch:
     resume_collect: int = 0
     kept: bool = False              # eine Auto-Antwort hängt im Original
     pointed: bool = False           # Hinweis dort nennt das Sammelticket
+    seconds: int = 0                # so lange läuft sie nach jeder Runde
+    # Tickets aus Antworten auf die Mail eines Menschen: Auslöser der
+    # Schleife, aber keine Runde.
+    first_replies: set = field(default_factory=set)
+    rounds: list = field(default_factory=list)  # Anlagezeiten der Runden
+    # Eine Mail antwortete nachweislich auf eine Eingangsbestätigung.
+    proven: bool = False
+    silent: bool = True             # noch kein Auto-Antwort-Header gesehen
+    contacts: set = field(default_factory=set)  # andere beantwortete Mails
+    refused: bool = False           # Graph ließ das Löschen nicht zu
+    job: dict = None                # eingereihte, noch nicht begonnene Arbeit
 
     @property
     def confirmed(self):
-        """Mehr als eine Schleifenmail gesehen - es ist wirklich eine."""
-        return bool(self.caught) or len(self.tickets) >= 2
+        """Ist es wirklich eine Schleife?
+
+        Mindestens eine Mail muss eine Runde sein - Antworten auf die Mail
+        eines Menschen sind keine, auch wenn zwei Postfächer darauf
+        antworten. Dazu eine zweite Schleifenmail; ohne Header und ohne
+        Nachweis braucht es SILENT_ROUNDS gleichartige.
+        """
+        rounds = len(self.rounds) + len(self.caught)
+        if not rounds:
+            return False
+        if self.silent and not self.proven:
+            return rounds >= SILENT_ROUNDS
+        return rounds + len(self.first_replies) >= 2
 
 
 def in_reply_to(headers):
     return ((headers or {}).get("in-reply-to") or "").strip()
+
+
+def reference_kind(headers, domain, message_id=""):
+    """Worauf antwortet diese Mail? TO_CONFIRMATION, TO_OTHER oder ""
+    (nicht zu erkennen).
+
+    domain ist die Domäne der Message-IDs von Eingangsbestätigungen
+    (message_domain). Mails, die jemand aus einem Ticket schreibt, tragen
+    eine andere (@tanss-openjdk). Der Autoresponder von Confixx setzt kein
+    In-Reply-To, übernimmt aber die Message-ID der beantworteten Mail als
+    eigene - auch das ist ein Nachweis.
+    """
+    if not domain:
+        return ""
+    own = message_id or (headers or {}).get("message-id") or ""
+    reference = in_reply_to(headers)
+    ending = "@%s>" % domain.lower()
+    if ending in reference.lower() or ending in own.lower():
+        return TO_CONFIRMATION
+    return TO_OTHER if reference else ""
 
 
 def matches_reference(subject, text, references, percent):
@@ -168,7 +239,7 @@ def is_generated(headers):
     return bool(auto_submitted(headers)) and not is_auto_reply(headers)
 
 
-def belongs_to_loop(message, watch, percent):
+def belongs_to_loop(message, watch, percent, domain=""):
     """Warum eine Postfach-Mail zur Schleife gehört - oder "".
 
     Verschoben werden nur automatische Antworten. Die erkennt man an den
@@ -176,10 +247,15 @@ def belongs_to_loop(message, watch, percent):
     X-Autorespond, Precedence: auto_reply) oder - bei Autorespondern, die
     keine setzen - daran, dass Betreff und Text einer Schleifenmail
     gleichen. Selbst erzeugte Meldungen (auto-generated) sind keine
-    Antworten und bleiben. Worauf die Mail antwortet (In-Reply-To),
-    entscheidet nichts: auch ein Mensch antwortet auf eine Ticket-Mail.
+    Antworten und bleiben. Dass eine Mail auf eine Bestätigung antwortet,
+    genügt nicht: Das tut auch ein Mensch. Antwortet sie aber auf eine
+    andere Mail (die einer Kollegin), ist sie keine Runde der Schleife.
     """
     if is_generated(message.get("headers")):
+        return ""
+    if (reference_kind(message.get("headers"), domain,
+                       message.get("message_id")) == TO_OTHER
+            and len(watch.contacts) < MAX_CONTACTS):
         return ""
     if is_auto_reply(message.get("headers")):
         return "Auto-Antwort-Header"
@@ -202,15 +278,16 @@ def prevent_reason(message, domain):
     """Warum eine Postfach-Mail vorbeugend gelöscht wird - oder "".
 
     Nur automatische Antworten (Auto-Antwort-Header, nicht
-    auto-generated) auf eine Mail von TANSS (In-Reply-To aus domain) ohne
+    auto-generated) auf eine Eingangsbestätigung (reference_kind) ohne
     Ticketnummer im Betreff: TANSS legte daraus ein neues Ticket an und
-    bestätigte es - der Beginn einer Schleife. Ob jemand aus TANSS dem
-    Absender vorher geschrieben hat, prüft der Aufrufer.
+    bestätigte es - der Beginn einer Schleife. Die Antwort auf die Mail
+    einer Kollegin ist hier nie gemeint, die trägt eine andere Message-ID.
     """
     headers = message.get("headers")
-    if not domain or is_generated(headers) or not is_auto_reply(headers):
+    if is_generated(headers) or not is_auto_reply(headers):
         return ""
-    if ("@%s>" % domain.lower()) not in in_reply_to(headers).lower():
+    if reference_kind(headers, domain,
+                      message.get("message_id")) != TO_CONFIRMATION:
         return ""
     if TICKET_NUMBER.search(message.get("subject") or ""):
         return ""
@@ -230,10 +307,10 @@ def repeat_candidate(message, domain):
     headers = message.get("headers")
     if is_generated(headers) or not is_auto_reply(headers):
         return False
-    reference = in_reply_to(headers).lower()
-    if not reference:
+    if not in_reply_to(headers):
         return False
-    return not (domain and ("@%s>" % domain.lower()) in reference)
+    return reference_kind(headers, domain,
+                          message.get("message_id")) != TO_CONFIRMATION
 
 
 def matches_reference_any(mails, references, percent):
@@ -348,6 +425,11 @@ class MailLoopGuard:
         self.clock = clock
         self.watches = {}
         self._recent = {}                       # Absender -> [(Zeit, Zeile)]
+        # Automatische Antworten der letzten Stunden je Absender, für
+        # langsame Schleifen: Absender -> [(Zeit, Zeile)]
+        self._history = {}
+        self._next_detect = 0.0
+        self._refused = set()       # Graph-IDs, deren Löschen scheiterte
         self._seen_mails = deque(maxlen=RESCAN_MAILS * 10)
         self._handled = set()                   # Graph-IDs, schon beurteilt
         self._graph_down = False
@@ -397,27 +479,37 @@ class MailLoopGuard:
         else:
             LOG.info("Mailschleifen-Wache gestartet (ohne Postfach: "
                      "erkennt und führt zusammen, fängt nichts ab).")
-        next_detect = 0.0
         while not stop_event.is_set():
             try:
-                if self.clock() >= next_detect:
-                    self.detect()
-                    next_detect = (self.clock()
-                                   + self.settings.detect_interval_seconds)
-                if self.intercepting and (self.watches or self.preventing):
-                    self.poll_mailbox()
-                self.expire()
+                self.tick()
             except Exception:
                 LOG.exception("Mailschleifen-Wache: Durchlauf "
                               "fehlgeschlagen - nächster Versuch folgt.")
             stop_event.wait(self._pause())
         LOG.info("Mailschleifen-Wache beendet.")
 
+    def tick(self):
+        """Ein Durchlauf: erkennen (im eigenen Takt), Postfach, Ablauf."""
+        if self.clock() >= self._next_detect:
+            self.detect()
+            self._next_detect = (self.clock()
+                                 + self.settings.detect_interval_seconds)
+        if self.intercepting and (self.watches or self.preventing):
+            self.poll_mailbox()
+        self.expire()
+
     def _pause(self):
-        """Wartezeit bis zum nächsten Durchlauf."""
+        """Wartezeit bis zum nächsten Durchlauf.
+
+        Während einer Wache kurz und ungleichmäßig: Trifft die Auto-Antwort
+        immer dieselben Sekunden vor dem Abruf von TANSS ein, verpasste sie
+        ein fester 15-s-Takt Runde für Runde.
+        """
         if not self.intercepting:
             return self.settings.detect_interval_seconds
-        if self.watches or self.preventing:
+        if self.watches:
+            return self.settings.watch_poll_seconds * random.uniform(0.6, 1)
+        if self.preventing:
             return self.settings.poll_interval_seconds
         return min(self.settings.detect_interval_seconds,
                    self.settings.poll_interval_seconds * 3)
@@ -546,11 +638,20 @@ class MailLoopGuard:
             # Nach dem Zusammenführen ist eine Schleifenmail die erste
             # Mail des Sammeltickets - kein neues Schleifenticket.
             return
+        # Es zählt, wann das Ticket entstand: Nach einem Neustart liest
+        # detect die letzten Mails noch einmal, nach einem Ausfall viele auf
+        # einmal - Stunden alte Antworten sind keine laufende Schleife.
         now = self.clock()
+        created = row.get("created") or now
+        if now - created > STALE_SECONDS:
+            now = created
         percent = self.settings.similarity_percent
+        automatic = is_auto_reply(row.get("headers"))
+        kind = reference_kind(row.get("headers"), self.message_domain)
         with self._lock:
+            self._end_watches(now)
             watch = self.watches.get(sender)
-            if watch is None and is_auto_reply(row.get("headers")):
+            if watch is None and automatic:
                 watch = self._sibling_watch(row)
                 if watch is not None:
                     # Zweite Adresse, die auf dieselbe Mail antwortete
@@ -562,12 +663,17 @@ class MailLoopGuard:
                 # Unter Wache und trotzdem ein neues Ticket: ohne Postfach
                 # der Normalfall, sonst war TANSS schneller. Gehört die
                 # Mail zur Schleife, wird das Ticket zusammengeführt.
-                if (is_auto_reply(row.get("headers"))
-                        or matches_reference(row.get("subject"),
-                                             row.get("text"),
-                                             watch.references, percent)):
+                if (automatic or matches_reference(
+                        row.get("subject"), row.get("text"),
+                        watch.references, percent)):
+                    watch.expires = max(watch.expires, now + watch.seconds)
+                    if self._separate_contact(watch, row, kind):
+                        LOG.info("Mailschleifen-Wache für %s: Ticket %d "
+                                 "antwortet auf eine andere Mail - keine "
+                                 "weitere Runde.", watch.sender,
+                                 row.get("ticket_id"))
+                        return
                     self._add_ticket(watch, row)
-                    watch.expires = now + self._watch_seconds()
                     LOG.info("Mailschleife %s: weiteres Ticket %d von %s.",
                              watch.sender, row.get("ticket_id"), sender)
                     self._report(watch)
@@ -575,20 +681,25 @@ class MailLoopGuard:
 
             recent = [entry for entry in self._recent.get(sender, [])
                       if now - entry[0] <= self._watch_seconds()]
-            if is_auto_reply(row.get("headers")):
+            if automatic:
                 watch = self._start_watch(sender, [row], now)
-                LOG.info("Mailschleifen-Wache für %s: automatische Antwort "
-                         "hat Ticket %d erzeugt - beobachte %d Minuten.",
-                         sender, row.get("ticket_id"),
-                         self.settings.watch_minutes)
+                if watch.expires > self.clock():
+                    LOG.info("Mailschleifen-Wache für %s: automatische "
+                             "Antwort hat Ticket %d erzeugt - beobachte %d "
+                             "Minuten.", sender, row.get("ticket_id"),
+                             watch.seconds // 60)
+                if kind != TO_OTHER:
+                    self._note_slow_round(watch, sender, row, now)
             else:
                 # Autoresponder ohne Header: erst die Wiederholung verrät
                 # ihn.
                 # Dieselbe Mail ein zweites Mal (gleiche Message-ID, etwa
-                # an zwei Adressen zugestellt) ist keine Wiederholung.
+                # an zwei Adressen zugestellt) ist keine Wiederholung, und
+                # was im selben Abruf kam, auch nicht.
                 message_id = (row.get("headers") or {}).get("message-id")
                 similar = [entry[1] for entry in recent
-                           if not (message_id and message_id == (
+                           if now - entry[0] >= ROUND_SECONDS
+                           and not (message_id and message_id == (
                                entry[1].get("headers") or {}).get(
                                    "message-id"))
                            and matches_reference(
@@ -597,15 +708,65 @@ class MailLoopGuard:
                                  entry[1].get("text"))], percent)]
                 if similar:
                     watch = self._start_watch(sender, similar + [row], now)
-                    LOG.info("Mailschleifen-Wache für %s: zweite "
-                             "gleichartige Mail hat Ticket %d erzeugt - "
-                             "beobachte %d Minuten.", sender,
-                             row.get("ticket_id"),
-                             self.settings.watch_minutes)
+                    if watch.expires > self.clock():
+                        LOG.info("Mailschleifen-Wache für %s: zweite "
+                                 "gleichartige Mail hat Ticket %d erzeugt - "
+                                 "beobachte %d Minuten.", sender,
+                                 row.get("ticket_id"), watch.seconds // 60)
                     self._report(watch)
             recent.append((now, row))
             self._recent[sender] = recent[-5:]
             self._prune_recent(now)
+
+    @staticmethod
+    def _separate_contact(watch, row, kind):
+        """Antwortet diese Mail auf eine andere Mail als die der Wache?
+
+        Dann hat jemand dem Absender noch einmal geschrieben (womöglich
+        aus einem anderen Ticket): keine Runde der Schleife, und in deren
+        Originalticket gehört die Antwort auch nicht - um sie kümmert sich
+        die Auto-Antwort-Erledigung. Aufrufer hält das Lock.
+        """
+        reference = in_reply_to(row.get("headers"))
+        if kind != TO_OTHER or reference in watch.reply_ids:
+            return False
+        watch.contacts.add(reference)
+        return len(watch.contacts) < MAX_CONTACTS
+
+    def _note_slow_round(self, watch, sender, row, now):
+        """Merkt eine automatische Antwort und erkennt an der dritten in
+        Folge eine langsame Schleife. Aufrufer hält das Lock."""
+        entries = [entry for entry in self._history.get(sender, [])
+                   if now - entry[0] <= SLOW_LOOP_SECONDS]
+        self._history[sender] = (entries + [(now, row)])[-3:]
+        for other in [other for other, items in self._history.items()
+                      if now - items[-1][0] > SLOW_LOOP_SECONDS]:
+            del self._history[other]
+        chain = self._history[sender]
+        if len(chain) < 3:
+            return
+        for (_, before), (_, after) in zip(chain, chain[1:]):
+            # Ein Ticket des Absenders oder eine Mail aus TANSS dazwischen
+            # erklärt die Antwort - dann ist es keine Schleife.
+            created = int(after.get("created") or now)
+            previous = self.lookups.previous_ticket_of_sender(
+                sender, after["ticket_id"], int(before.get("created") or 0))
+            if previous is None or previous > before["ticket_id"]:
+                return
+            if self.lookups.outbound_ticket(
+                    [sender], created,
+                    created - PREVIOUS_TICKET_SECONDS) != 0:
+                return
+        gap = max(after[0] - before[0]
+                  for before, after in zip(chain, chain[1:]))
+        watch.rounds = [int(entry[0]) for entry in chain]
+        watch.seconds = int(min(SLOW_WATCH_SECONDS,
+                                max(watch.seconds, 2 * gap)))
+        watch.expires = now + watch.seconds
+        LOG.info("Mailschleife %s: dritte automatische Antwort in Folge, "
+                 "eine Runde dauert bis zu %d Minuten - beobachte %d "
+                 "Minuten.", sender, gap // 60, watch.seconds // 60)
+        self._report(watch)
 
     def _prune_recent(self, now):
         for sender in [sender for sender, entries in self._recent.items()
@@ -630,7 +791,8 @@ class MailLoopGuard:
             sender=sender,
             since=int(min(row.get("created") or now for row in rows))
             - MAILBOX_LOOKBACK_SECONDS,
-            expires=now + self._watch_seconds(), first=first)
+            expires=now + self._watch_seconds(), first=first,
+            seconds=self._watch_seconds())
         for row in rows:
             self._add_ticket(watch, row)
         # Ob die Wache die frühere Schleife wirklich fortsetzt, zeigt erst
@@ -687,11 +849,22 @@ class MailLoopGuard:
             self.state.mark_done(REMEMBER_PREFIX + sender, watch.original_id,
                                  detail)
 
-    @staticmethod
-    def _add_ticket(watch, row):
+    def _add_ticket(self, watch, row):
         ticket_id = row.get("ticket_id")
+        kind = reference_kind(row.get("headers"), self.message_domain)
         if ticket_id and ticket_id not in watch.tickets:
             watch.tickets.append(ticket_id)
+            if kind == TO_OTHER and len(watch.contacts) < MAX_CONTACTS:
+                watch.first_replies.add(ticket_id)
+            else:
+                created = int(row.get("created") or self.clock())
+                if all(abs(created - other) >= ROUND_SECONDS
+                       for other in watch.rounds):
+                    watch.rounds.append(created)
+        if kind == TO_CONFIRMATION:
+            watch.proven = True
+        if is_auto_reply(row.get("headers")):
+            watch.silent = False
         sender = (row.get("sender") or "").strip().lower()
         if sender and sender not in watch.senders:
             watch.senders.append(sender)
@@ -754,7 +927,12 @@ class MailLoopGuard:
             return                   # Datenbank weg - gleich noch einmal
         for message in pending:
             sender = (message.get("sender") or "").lower()
-            if message.get("message_id") in known:
+            # Eine von der Bestätigung übernommene Message-ID (Confixx) ist
+            # keine eigene: Kommt die Antwort zweimal, kennt TANSS die ID
+            # schon und holt die zweite trotzdem.
+            borrowed = (self.message_domain and "@%s>" % self.message_domain
+                        in (message.get("message_id") or "").lower())
+            if message.get("message_id") in known and not borrowed:
                 # Hat TANSS schon - daraus ist längst ein Ticket geworden.
                 self._handled.add(message.get("id"))
                 continue
@@ -763,7 +941,8 @@ class MailLoopGuard:
                     message.get("received")
                     and message["received"] < watch.since):
                 reason = belongs_to_loop(message, watch,
-                                         self.settings.similarity_percent)
+                                         self.settings.similarity_percent,
+                                         self.message_domain)
                 if reason:
                     self._catch(watch, message, reason, now)
                     continue
@@ -771,7 +950,7 @@ class MailLoopGuard:
                          "Schleife - bleibt im Postfach.", watch.sender,
                          message.get("subject"))
             if prevent_reason(message, domain):
-                self._prevent(message, sender, now)
+                self._prevent(message, sender)
                 continue
             if preventing and repeat_candidate(message, domain):
                 self._drop_repeat(message, sender, now)
@@ -807,24 +986,13 @@ class MailLoopGuard:
                      "hängt schon an Ticket %d.", sender,
                      message.get("subject"), ticket_id)
 
-    def _prevent(self, message, sender, now):
-        """Löscht eine Auto-Antwort auf eine TANSS-Mail, bevor daraus ein
-        Ticket wird - außer der Absender ist ausgenommen oder jemand aus
-        TANSS hat ihm kurz vorher geschrieben: Die Abwesenheitsnotiz soll
-        die Kollegin sehen (wird daraus eine Schleife, greift die Wache)."""
+    def _prevent(self, message, sender):
+        """Löscht eine Auto-Antwort auf eine Eingangsbestätigung, bevor
+        daraus ein Ticket wird - außer der Absender ist ausgenommen. Die
+        Abwesenheitsnotiz auf die Mail einer Kollegin bleibt: Die trägt
+        eine andere Message-ID."""
         if self._ignored(sender):
             self._handled.add(message.get("id"))
-            return
-        received = int(message.get("received") or now)
-        ticket_id = self.lookups.outbound_ticket(
-            [sender], received, received - PREVIOUS_TICKET_SECONDS)
-        if ticket_id is None:
-            return                   # Datenbank weg - gleich noch einmal
-        if ticket_id:
-            self._handled.add(message.get("id"))
-            LOG.info("Auto-Antwort von %s (\"%s\") bleibt: aus Ticket %d "
-                     "wurde ihm kurz vorher geschrieben.", sender,
-                     message.get("subject"), ticket_id)
             return
         if self._delete(message, sender, PREVENT_REASON):
             LOG.info("Auto-Antwort von %s (\"%s\") vorbeugend gelöscht - "
@@ -833,8 +1001,8 @@ class MailLoopGuard:
 
     def _delete(self, message, sender, reason):
         """Löscht eine Mail im Postfach. True, wenn sie gelöscht wurde;
-        False im Probelauf, wenn sie schon weg war oder Graph sich
-        weigerte (dann versucht es der nächste Durchlauf wieder)."""
+        False im Probelauf oder wenn sie schon weg war; None, wenn Graph
+        sich weigerte (dann versucht es der nächste Durchlauf wieder)."""
         from .graph import GraphError
         if self.cfg.dry_run:
             self._handled.add(message.get("id"))
@@ -851,19 +1019,32 @@ class MailLoopGuard:
                 return False
             # Nicht als erledigt merken - der nächste Durchlauf versucht
             # es wieder, solange TANSS die Mail nicht geholt hat.
-            LOG.warning("Mail \"%s\" von %s ließ sich nicht löschen: %s",
-                        message.get("subject"), sender, error)
-            return False
+            # Gewarnt wird je Mail einmal: Am 15.12.2026 standen 566
+            # gleiche Zeilen im Journal.
+            if message.get("id") not in self._refused:
+                self._refused.add(message.get("id"))
+                LOG.warning("Mail \"%s\" von %s ließ sich nicht löschen: %s",
+                            message.get("subject"), sender, error)
+            return None
         self._handled.add(message.get("id"))
         return True
 
     def _catch(self, watch, message, reason, now):
-        if not self._delete(message, watch.sender, reason):
+        deleted = self._delete(message, watch.sender, reason)
+        if deleted is None:
+            watch.refused = True
+        if not deleted:
             return
         with self._lock:
             watch.caught.append({"received": message.get("received") or now,
                                  "subject": message.get("subject") or ""})
-            watch.expires = now + self._watch_seconds()
+            watch.refused = False
+            if is_auto_reply(message.get("headers")):
+                watch.silent = False
+            if reference_kind(message.get("headers"), self.message_domain,
+                              message.get("message_id")) == TO_CONFIRMATION:
+                watch.proven = True
+            watch.expires = max(watch.expires, now + watch.seconds)
         LOG.info("Mailschleife %s: Mail \"%s\" abgefangen und gelöscht "
                  "(%s).", watch.sender, message.get("subject"), reason)
         with self._lock:
@@ -871,22 +1052,28 @@ class MailLoopGuard:
 
     def expire(self):
         """Beendet abgelaufene Wachen."""
-        now = self.clock()
         with self._lock:
-            ended = []
-            for sender in [sender for sender, watch in self.watches.items()
-                           if watch.expires <= now]:
-                watch = self.watches.pop(sender)
-                if watch not in ended:  # mehrere Adressen, eine Wache
-                    ended.append(watch)
-            for watch in ended:
-                LOG.info("Mailschleifen-Wache für %s beendet (%d Mails "
-                         "abgefangen, %d Tickets).",
-                         ", ".join(watch.senders) or watch.sender,
-                         len(watch.caught), len(watch.tickets))
-                self._remember(watch)
+            self._end_watches(self.clock())
             if not self.watches and not self.preventing:
                 self._handled.clear()
+            if not self.watches:
+                self._refused.clear()
+
+    def _end_watches(self, now):
+        """Beendet die Wachen, die bis now liefen; Aufrufer hält das
+        Lock."""
+        ended = []
+        for sender in [sender for sender, watch in self.watches.items()
+                       if watch.expires <= now]:
+            watch = self.watches.pop(sender)
+            if watch not in ended:      # mehrere Adressen, eine Wache
+                ended.append(watch)
+        for watch in ended:
+            LOG.info("Mailschleifen-Wache für %s beendet (%d Mails "
+                     "abgefangen, %d Tickets).",
+                     ", ".join(watch.senders) or watch.sender,
+                     len(watch.caught), len(watch.tickets))
+            self._remember(watch)
 
     # -- Nacharbeit in TANSS (läuft im Worker)
 
@@ -894,7 +1081,9 @@ class MailLoopGuard:
         """Reiht die Nacharbeit ein, sobald die Schleife bestätigt ist.
 
         Aufrufer hält das Lock. Übergeben wird nur, was seit der letzten
-        Meldung dazukam.
+        Meldung dazukam. Wartet die letzte Meldung noch auf den Worker,
+        kommt es dort hinzu - sonst stünden drei Kommentare statt einem im
+        Ticket (#261188 am 22.12.2026).
         """
         if not watch.confirmed:
             return
@@ -906,8 +1095,13 @@ class MailLoopGuard:
         watch.reported_tickets.update(tickets)
         self._loop_tickets.update(tickets)
         watch.reported_caught = len(watch.caught)
-        self.enqueue(self.write_up, {"watch": watch, "tickets": tickets,
-                                     "caught": caught})
+        if watch.job is not None:
+            watch.job["tickets"].extend(tickets)
+            watch.job["caught"].extend(caught)
+            return
+        watch.job = {"watch": watch, "tickets": tickets,
+                     "caught": list(caught)}
+        self.enqueue(self.write_up, watch.job)
 
     def write_up(self, job):
         """Führt Schleifentickets zusammen und vermerkt die Schleife.
@@ -917,6 +1111,9 @@ class MailLoopGuard:
         Schleife.
         """
         watch = job["watch"]
+        with self._lock:
+            if watch.job is job:
+                watch.job = None        # ab jetzt beginnt eine neue Meldung
         decided = bool(watch.original_id)
         original, earlier = self.find_original(watch)
         watch.original_id = original
@@ -942,7 +1139,9 @@ class MailLoopGuard:
             if ticket_id == collect:
                 continue
             target = original
-            if self.settings.collect and self._keeps_reply(watch, original):
+            if (self.settings.collect
+                    and ticket_id not in watch.first_replies
+                    and self._keeps_reply(watch, original)):
                 # Erst jetzt entsteht das Sammelticket: Geht nur ein
                 # Ticket ins Originalticket, braucht es keins.
                 if not collect:
@@ -993,11 +1192,11 @@ class MailLoopGuard:
             LOG.info("Mailschleife %s: Originalticket %d - %d Tickets "
                      "zusammengeführt, %d Mails abgefangen.", watch.sender,
                      original, len(merged), len(caught))
-        not_stopped = not self.intercepting
-        if not_stopped and watch.noticed and (not separate or watch.pointed):
-            # Ohne Postfach läuft die Schleife weiter; ein Kommentar je
-            # weiterem Ticket wäre nur Lärm - das Journal genügt. Nur der
-            # Verweis aufs Sammelticket kommt noch ins Originalticket.
+        not_stopped = not self.intercepting or watch.refused
+        if watch.noticed and not caught and (not separate or watch.pointed):
+            # Läuft die Schleife weiter, wäre ein Kommentar je weiterem
+            # Ticket nur Lärm - das Journal genügt. Nur der Verweis aufs
+            # Sammelticket kommt noch ins Originalticket.
             return
         resumed = (watch.resume_seen
                    if watch.resume_id and original == watch.resume_id else 0)

@@ -4,7 +4,8 @@ Usage: python -m tanss_triage                        # Dauerbetrieb (Polling)
        python -m tanss_triage --duplicate 260148 --dry-run
        python -m tanss_triage --mail-ticket 261174 --dry-run
        python -m tanss_triage --graph-check --dry-run
-       python -m tanss_triage --identify 07432994360
+       python -m tanss_triage --smtp-check
+       python -m tanss_triage --identify 0711000001
        python -m tanss_triage --mail 356324
 
 Autor: SO, (c) abasoft GmbH 2026-09-10
@@ -20,13 +21,14 @@ Beschreibung: Kommandozeile von TANSS-Triage. Ohne Optionen startet der
               Thread (mit Graph auch mit Postfach-Zugriff). Sauberes Ende
               bei SIGTERM/SIGINT (systemd). Die übrigen Kommandos sind
               Einzelläufe für Test und Diagnose.
-Letzte Änderung: 2026-12-16
+Letzte Änderung: 2026-12-28
 """
 
 import argparse
 import json
 import logging
 import signal
+import smtplib
 import sys
 import threading
 import time
@@ -49,8 +51,11 @@ from .mail_loop import (MailLoopGuard, is_collection_ticket, message_domain,
                         prevent_reason)
 from .mail_triage import MailTriager
 from .masking import configure as configure_masking
+from .outage_mail import (TEST_COMPANY_ID, TEST_TICKET_ID, OutageMailer,
+                          build_message, connect, disconnect, sample_report,
+                          send)
 from .poller import Poller
-from .processor import Processor
+from .processor import Processor, ticket_url
 from .state import State
 from .system_mails import SystemMailMerger, is_automatic
 from .tanss_client import TanssClient
@@ -87,6 +92,9 @@ def build_parser():
     mode.add_argument("--graph-check", action="store_true",
                       help="Graph-Zugang prüfen: anmelden und das "
                            "Postfach lesen (ändert nichts)")
+    mode.add_argument("--smtp-check", action="store_true",
+                      help="Testmail an die Empfänger der Ausfall-Mail "
+                           "schicken (mit --dry-run nur anmelden)")
     mode.add_argument("--identify", metavar="NUMMER",
                       help="Rufnummer auflösen und die rohe Antwort zeigen")
     mode.add_argument("--mail", type=int, metavar="ID",
@@ -95,8 +103,19 @@ def build_parser():
     return parser
 
 
-def build_processor(cfg, client, state, llm):
+def build_outage_mailer(cfg, client, state):
+    return OutageMailer(
+        cfg=cfg, state=state, client=client,
+        labels_lookup=lambda ticket_id, company_id, employee_id:
+            db.fetch_outage_labels(cfg.db, ticket_id, company_id,
+                                   employee_id),
+        url_for=lambda ticket_id, company_id: ticket_url(
+            cfg.tanss.base_url, ticket_id, company_id))
+
+
+def build_processor(cfg, client, state, llm, outage_mailer=None):
     return Processor(
+        outage_mailer=outage_mailer,
         cfg=cfg,
         client=client,
         transcriber=Transcriber(cfg.whisper),
@@ -141,13 +160,15 @@ def build_duplicate_checker(cfg, client, state, llm, merger=None, guard=None):
                                                            ticket_ids))
 
 
-def build_mail_triager(cfg, client, state, llm, closer=None):
+def build_mail_triager(cfg, client, state, llm, closer=None,
+                       outage_mailer=None):
     return MailTriager(
         cfg=cfg, client=client, llm=llm, state=state,
         origin_lookup=lambda ticket_id: fetch_origin_mail(cfg.db, ticket_id),
         contacts_lookup=lambda company_id: db.company_contacts(cfg.db,
                                                                company_id),
-        schedule_auto_reply=closer.schedule if closer else None)
+        schedule_auto_reply=closer.schedule if closer else None,
+        outage_mailer=outage_mailer)
 
 
 def build_auto_reply_closer(cfg, client, state, guard=None):
@@ -219,7 +240,9 @@ def serve(cfg, client):
     Signal."""
     state = State(cfg.state.db_path)
     llm = build_llm(cfg.llm)
-    processor = build_processor(cfg, client, state, llm)
+    # Eine Ausfall-Mail für beide Aufbereitungen und die Wiederholung.
+    outage_mailer = build_outage_mailer(cfg, client, state)
+    processor = build_processor(cfg, client, state, llm, outage_mailer)
     assigner = build_mail_assigner(cfg, client, state)
     # Die Wache reiht ihre Nacharbeit in die Worker-Queue ein; die gibt es
     # erst weiter unten, der Thread startet aber auch erst danach.
@@ -227,7 +250,8 @@ def serve(cfg, client):
         cfg, client, state,
         enqueue=lambda handler, payload: work_queue.put((handler, payload)))
     closer = build_auto_reply_closer(cfg, client, state, guard)
-    triager = build_mail_triager(cfg, client, state, llm, closer)
+    triager = build_mail_triager(cfg, client, state, llm, closer,
+                                 outage_mailer)
     merger = build_system_mail_merger(cfg, client, state, triager)
     checker = build_duplicate_checker(cfg, client, state, llm, merger, guard)
     if cfg.duplicates.enabled and not checker.active:
@@ -322,12 +346,15 @@ def serve(cfg, client):
     LOG.info("tanss-triage %s bereit (Polling alle %ds, LLM: %s, "
              "Whisper: %s, Duplikat-Erkennung: %s, Formular-Zuordnung: %s, "
              "Mail-Triage: %s, Systemmail-Bündelung: %s, "
-             "Schleifen-Wache: %s, Auto-Antworten schließen: %s%s).",
+             "Schleifen-Wache: %s, Auto-Antworten schließen: %s, "
+             "Ausfall-Mail: %s%s).",
              __version__, cfg.polling.interval_seconds,
              cfg.llm.resolved_provider(), cfg.whisper.model,
              switch(checker.active), switch(assigner.active),
              switch(triager.active),
              switch(merger.active), loop_mode, switch(closer.active),
+             "an %s" % ", ".join(cfg.outage.mail_recipients)
+             if outage_mailer.active else "aus",
              ", dry-run" if cfg.dry_run else "")
     while not stop_event.is_set():
         try:
@@ -336,6 +363,9 @@ def serve(cfg, client):
             # nur dort wird in TANSS geschrieben).
             for ticket_id in closer.due_tickets():
                 work_queue.put((closer.process_ticket, ticket_id))
+            # Ausfall-Mails, deren Versand scheiterte
+            for ticket_id in outage_mailer.due_tickets():
+                work_queue.put((outage_mailer.retry, ticket_id))
         except Exception:
             LOG.exception("Poll-Zyklus fehlgeschlagen - nächster Versuch "
                           "im Intervall.")
@@ -378,16 +408,51 @@ def graph_check(cfg):
         print("Anmeldung per %s. Schleifenmails werden gelöscht (\"Gelöschte "
               "Elemente\"); Postfach-Abruf bei laufender Wache alle %d s."
               % ("Client-Secret" if cfg.graph.client_secret
-                 else "Zertifikat", settings.poll_interval_seconds))
-        print("[weg] = Auto-Antwort auf eine Mail von %s - vorbeugendes "
-              "Löschen (prevent) ist %s; es lässt sie liegen, wenn aus "
-              "TANSS kurz vorher jemand an den Absender schrieb."
+                 else "Zertifikat", settings.watch_poll_seconds))
+        print("[weg] = Auto-Antwort auf eine Eingangsbestätigung von %s - "
+              "vorbeugendes Löschen (prevent) ist %s."
               % (domain or "?", "an, Abruf ständig" if settings.prevent
                  else "aus"))
     except GraphError as error:
         print("GRAPH:", error, file=sys.stderr)
         return 1
     return 0
+
+
+def smtp_check(cfg):
+    """Schickt eine Testmail an die Empfänger der Ausfall-Mail; im dry-run
+    bleibt es bei Verbindung und Anmeldung."""
+    problems = cfg.smtp_problems()
+    if problems:
+        for problem in problems:
+            print("KONFIGURATION:", problem, file=sys.stderr)
+        return 2
+    smtp = cfg.smtp
+    recipients = cfg.outage.mail_recipients
+    try:
+        if cfg.dry_run:
+            disconnect(connect(smtp))
+            print("Verbindung zu %s:%d (%s)%s in Ordnung - keine Mail "
+                  "verschickt." % (smtp.host, smtp.resolved_port(),
+                                   smtp.protocol, " und Anmeldung"
+                                   if smtp.username else ""))
+            return 0
+        report = sample_report(ticket_url(
+            cfg.tanss.base_url, TEST_TICKET_ID, TEST_COMPANY_ID))
+        refused = send(smtp, build_message(
+            report, smtp.resolved_sender(), recipients))
+    except (smtplib.SMTPException, OSError) as error:
+        print("SMTP:", error, file=sys.stderr)
+        return 1
+    for address, reason in refused.items():
+        print("SMTP: %s abgelehnt: %s" % (address, reason), file=sys.stderr)
+    print("Testmail von %s verschickt an: %s" % (
+        smtp.resolved_sender(), ", ".join(
+            address for address in recipients if address not in refused)))
+    if not cfg.outage.enabled:
+        print("Achtung: [outage] enabled ist false - Ausfälle werden nicht "
+              "gemeldet.")
+    return 1 if refused else 0
 
 
 def main(argv=None):
@@ -399,6 +464,9 @@ def main(argv=None):
 
     if arguments.graph_check:
         return graph_check(cfg)
+
+    if arguments.smtp_check:
+        return smtp_check(cfg)
 
     problems = cfg.check()
     if problems:
@@ -429,8 +497,10 @@ def main(argv=None):
 
     if arguments.ticket:
         state = State(cfg.state.db_path)
-        build_processor(cfg, client, state,
-                        build_llm(cfg.llm)).process_ticket(arguments.ticket)
+        build_processor(
+            cfg, client, state, build_llm(cfg.llm),
+            build_outage_mailer(cfg, client, state)).process_ticket(
+                arguments.ticket)
         return 0
 
     if arguments.duplicate:
@@ -460,7 +530,8 @@ def main(argv=None):
         # sie der Dienst nach der Wartezeit (gleiche state.db).
         closer = build_auto_reply_closer(cfg, client, state)
         triager = build_mail_triager(cfg, client, state, build_llm(cfg.llm),
-                                     closer)
+                                     closer,
+                                     build_outage_mailer(cfg, client, state))
         merger = build_system_mail_merger(cfg, client, state, triager)
         if not triager.active:
             LOG.info("Mail-Triage ruht ([mail_triage] enabled ist false "

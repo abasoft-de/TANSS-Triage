@@ -59,9 +59,10 @@ Für jedes gefundene Ticket:
    - **Abteilung**: jedes Starface-Ticket landet bei der HLE, solange es
      noch keiner Abteilung zugewiesen ist (`[departments]`).
    - **Praxisausfall** (erkennt das LLM: Server weg, Praxis kann nicht
-     arbeiten): Betreff "SERVERAUSFALL !! ...", Fälligkeit und Deadline
+     arbeiten): Betreff "PRAXISAUSFALL !! ...", Fälligkeit und Deadline
      sofort, Tag DRINGEND (`[outage]`) - ebenso bei Mail-Tickets
-     ([Mail-Tickets aufbereiten](#mail-tickets-aufbereiten)).
+     ([Mail-Tickets aufbereiten](#mail-tickets-aufbereiten)). Auf Wunsch
+     geht dazu eine Mail hinaus ([Ausfall-Mail](#ausfall-mail)).
    - **Überschreib-Schutz**: Betreff wird nur ersetzt, solange er noch mit
      "Sie haben eine Sprachnachricht" beginnt; die Beschreibung nur, solange
      die Starface-Boilerplate ("WARNUNG: EXTERNE NACHRICHT" / "STARFACE")
@@ -226,10 +227,10 @@ zugewiesen sein, die geschrieben hat. Mails aus dem EVA-Supportformular
 melden beides selbst:
 
 ```
-Praxis: Kundenkürzel GOLREU
-Kubez aus System: GOLREU
-EIO aus System: 304
-Name: Dr. Rozak
+Praxis: Kundenkürzel MUSTER
+Kubez aus System: MUSTER
+EIO aus System: 100
+Name: Dr. Testarzt
 ```
 
 TANSS legt das Ticket trotzdem ohne Firma an. TANSS-Triage ordnet zu, in
@@ -297,9 +298,11 @@ Beschreibung im Stil der Hotline, so wie den Starface-Tickets
   `Auto-Submitted: auto-generated` oder laut LLM: Hardware-Alarm,
   Monitoring, Backup, Updates): Der Betreff bleibt der der Meldung - an ihm
   erkennen die Kolleg*innen den Alarm, und die Bündelung braucht ihn. Die
-  Beschreibung wird zu ein, zwei Sätzen plus Zeilen wie "Gerät: ...",
-  "Seriennummer: ...", "Schweregrad: ...", "Verwaltung: ..." und zuletzt
-  "Meldung: ..." mit dem Kern der Meldung im Original. Ausschalten mit
+  Beschreibung wird zu einem Kernsatz, bei Bedarf Stichpunkten (was zu
+  tun ist), Zeilen wie "Gerät: ...", "Seriennummer: ...", "Schweregrad:
+  ...", "Verwaltung: ..." und zuletzt "Meldung:" mit dem Kern der Meldung
+  im Original, eine Meldung je Zeile. Der Schweregrad steht nur da, wenn
+  die Meldung ihn als solchen nennt. Ausschalten mit
   `system_mails = false`.
 - **MIME im Mailtext:** Manche Geräte (iRMC/RMManager) kommen so bei TANSS
   an, dass das ganze MIME-Gerüst im Text steht - mit quoted-printable und
@@ -316,9 +319,10 @@ Beschreibung im Stil der Hotline, so wie den Starface-Tickets
   dem der Mail entspricht, die Beschreibung nur, solange sie der Mailtext
   ist. Was Kolleg*innen schon angepasst haben, bleibt.
 - **Ergebnis:** Betreff nach denselben Regeln wie bei Sprachnachrichten
-  (Telegrammstil, Hausabkürzungen, "-> RR ..."), Beschreibung mit 1-3 Sätzen
-  und Zeilen wie "Absenderin: ...", "Rückruf unter: ...", "Arbeitsplatz:
-  ...". Genannte Ticketnummern bleiben als "Bezug: Ticket #..." erhalten.
+  (Telegrammstil, Hausabkürzungen, "-> RR ..."), Beschreibung gegliedert
+  (siehe unten) mit Zeilen wie "Absenderin: ...", "Rückruf unter: ...",
+  "Arbeitsplatz: ...". Genannte Ticketnummern bleiben als "Bezug: Ticket
+  #..." erhalten.
   Die Originalmail hängt weiter am Ticket.
 - **Person:** Gehört das Ticket einer Firma und ist noch keine Person
   zugewiesen, wählt das LLM im selben Aufruf die schreibende Person aus
@@ -326,17 +330,76 @@ Beschreibung im Stil der Hotline, so wie den Starface-Tickets
   ([Firma und Person](#firma-und-person-von-mail-tickets)).
 - **Praxisausfall:** Schreibt ein Mensch, dass die Praxis nicht arbeiten
   kann (Server weg, EVA startet nirgends), gilt dasselbe wie bei
-  Sprachnachrichten: Betreff "SERVERAUSFALL !! ..." (ein von Hand
+  Sprachnachrichten: Betreff "PRAXISAUSFALL !! ..." (ein von Hand
   geänderter Betreff bleibt), Fälligkeit und Deadline sofort, Tag
   DRINGEND. Systemmeldungen wie "Server offline" zählen nie - sie kommen
   oft und erledigen sich häufig von selbst. Ausschalten mit `[outage]
-  mail_tickets = false`.
+  mail_tickets = false`. Siehe auch [Ausfall-Mail](#ausfall-mail).
 - Zugangsdaten werden vor dem LLM-Aufruf geschwärzt (`[masking]`).
 
-In beiden Aufbereitungen (Sprachnachricht und Mail) nennt die Beschreibung
-die Person beim Namen ("Fr. Müller meldet ...", "Dr. Muster bittet ...");
-nur ohne Namen steht dort "Anrufer"/"Anruferin" bzw.
-"Absender"/"Absenderin", passend gebeugt.
+In beiden Aufbereitungen (Sprachnachricht und Mail) ist die Beschreibung
+gegliedert statt Fließtext - TANSS zeigt sie als reinen Text, also mit
+Zeilen und Leerzeilen, ohne Markdown:
+
+```
+eRezepte lassen sich am Standort Nord nicht direkt signiert senden.
+
+- Bei Vertretungsärztin Fr. Dr. Müller wird die LANR von Hrn. Schmidt verlangt
+- Die LANR wurde bereits geändert
+
+Gewünscht: Rückruf Di 15.12. vormittags ab 9 Uhr
+
+Absenderin: Frau Erika Beispiel
+Rückruf unter: 0711 000000
+Standort: Nord
+```
+
+- **Kernsatz:** eine Zeile mit der Sache selbst.
+- **Stichpunkte** ("- "), eine Tatsache je Zeile; mehrere Anliegen
+  nummeriert. Ein Punkt hat höchstens 140 Zeichen. Zwischenzeilen nur
+  "Auswirkung:" und "Bisher:", und nur, wo sie etwas ordnen.
+- **"Gewünscht: ..."**, wenn etwas Bestimmtes erbeten wird.
+- **Kontaktblock:** "Anrufer:"/"Anruferin:" bzw.
+  "Absender:"/"Absenderin:", Rückruf, Arbeitsplatz, Standort. Wer sich
+  meldet, steht hier und nicht mehr im ersten Satz ("Fr. Müller meldet
+  ..."); ohne Namen entfällt die Zeile. Alle übrigen Personen nennt die
+  Beschreibung beim Namen.
+- Ein kurzes Anliegen bleibt kurz: Kernsatz und Kontaktblock.
+
+Die Regeln stehen einmal im Code (`triage.DESCRIPTION_RULES`) und gelten
+für beide Prompts. Nach dem LLM glättet `tidy_description` die Form:
+Leerraum am Zeilenende, mehrfache Leerzeilen, Markdown-Fettdruck und
+fremde Aufzählungszeichen.
+
+## Ausfall-Mail
+
+Erkennt das LLM in einer Sprachnachricht oder in der Mail eines Menschen
+einen Praxisausfall, geht eine E-Mail "TANSS-Triage: Praxisausfall bei
+<KUBEZ>" an die Adressen aus `[outage] mail_recipients`. Darin stehen
+Zeitpunkt, Kunde, Melder, Anrufnummer bzw. Absender, das Ticket samt Link
+und die aufbereitete Beschreibung - nicht das Transkript oder die
+Originalmail, die können Patientendaten enthalten. Die Mail ist
+formatiert; Programme ohne HTML zeigen denselben Inhalt als reinen Text.
+
+- **Eine Mail je Ticket**, gleich nach der Erkennung und vor dem
+  Ticket-Update. Meldet sich eine Praxis mehrfach und entstehen mehrere
+  Tickets, kommen mehrere Mails.
+- **Scheitert der Versand,** versucht es der Dienst rund eine Stunde lang
+  weiter. Lehnt der Server die Anmeldung ab, gibt er nach drei Versuchen
+  auf (viele Anbieter sperren sonst das Konto). Beides steht im Journal.
+- **SMTP-Konto** in der `.env`: `SMTP_HOST`, `SMTP_PORT`, `SMTP_PROTOCOL`
+  (`TLS` = STARTTLS, `SSL`, `RAW` = unverschlüsselt), `SMTP_USERNAME`,
+  `SMTP_PASSWORD` und, falls der Benutzername keine Mailadresse ist,
+  `SMTP_FROM`. Ohne Port gilt 587, 465 bzw. 25. Bei TLS und SSL muss das
+  Zertifikat des Servers gültig sein.
+- **Empfänger** in der `config.toml`; eine leere Liste schaltet die Mail
+  ab. Adressen, deren Mails TANSS abholt (tanss@, support@), gehören nicht
+  hinein: Jede Ausfall-Mail würde ein Ticket. Das abgeholte Postfach selbst
+  (`[graph] mailbox`) lehnt das Programm beim Start ab.
+- **Testen:** `--smtp-check` schickt eine als Test gekennzeichnete Mail an
+  alle Empfänger, mit `--dry-run` prüft es nur Verbindung und Anmeldung.
+  Der Link darin führt zum erledigten Testticket #263334 bei ABASTU
+  (`outage_mail.TEST_TICKET_ID`).
 
 ## Leere Sprachnachrichten schließen
 
@@ -449,6 +512,30 @@ Graph-Zugang - unterbricht die Schleife:
    Antwortet eine zweite Adresse auf **dieselbe** Mail (gleiches
    `In-Reply-To` - etwa `info@` und das per Weiterleitung beteiligte
    `rezeption@` einer Praxis), gehört sie zur selben Wache.
+   Eine Wache heißt noch nicht Schleife. Die ist es erst, wenn eine
+   automatische Antwort der **Eingangsbestätigung** gilt: Deren
+   Message-IDs enden auf `tanss_message_domain`, die von Mails der
+   Kolleg*innen auf `@tanss-openjdk`. Zusammengeführt und gemeldet wird
+   erst dann:
+   - Antworten auf die Mail eines Menschen sind keine Runde - auch nicht,
+     wenn zwei Abwesende auf dieselbe Mail antworten (#262408 am
+     22.12.2026) oder zwei Kolleginnen derselben Praxis aus zwei Tickets
+     schreiben. Um diese Tickets kümmert sich die
+     Auto-Antwort-Erledigung.
+   - Ist nicht zu erkennen, worauf die Antwort sich bezieht (GMX und
+     web.de setzen kein `In-Reply-To`), zählen zwei Runden. Der
+     Autoresponder von Confixx übernimmt die Message-ID der beantworteten
+     Mail als eigene - auch das gilt als Nachweis.
+   - Ohne Auto-Antwort-Header braucht es drei gleichartige Mails aus
+     verschiedenen Abrufen: Zweimal dasselbe schickt auch ein Mensch
+     ("diesmal mit Anhang"), 17 Mal in fünf Monaten.
+   - Langsame Schleifen, deren Runde länger dauert als eine Wache, erkennt
+     das Programm an der dritten Auto-Antwort in Folge binnen 6 Stunden,
+     wenn dazwischen weder ein anderes Ticket des Absenders noch eine Mail
+     aus TANSS lag. Ohne Auto-Antwort-Header bleiben sie unerkannt.
+   - Nach einem Neustart zählt die Anlagezeit der Tickets: Stunden alte
+     Antworten gelten nicht als laufende Schleife.
+
    Eine Schleife entsteht nur aus *Antworten*: Selbst erzeugte Meldungen
    (`Auto-Submitted: auto-generated`, etwa Sicherheitswarnungen oder
    Portal-Benachrichtigungen) lösen nie eine Wache aus, werden nicht
@@ -456,10 +543,12 @@ Graph-Zugang - unterbricht die Schleife:
    Systemmail-Prüfung.
 2. **Abfangen** (nur mit `intercept = true` und `[graph]`): Solange eine
    Wache läuft, liest das Programm das Postfach
-   alle `poll_interval_seconds` (15) über Microsoft Graph - höchstens halb
-   so lang wie der Abruf von TANSS (`tanss_fetch_seconds`, 60: TANSS holt
-   minütlich ab, nachgemessen an den Anlagezeiten der Mail-Tickets).
-   Ohne laufende Wache fragt es Graph gar nicht. Eine Mail des bewachten
+   mindestens alle `watch_poll_seconds` (5) über Microsoft Graph, in
+   leicht wechselndem Abstand: Trifft die Antwort immer kurz vor dem
+   minütlichen Abruf von TANSS ein, verpasste ein fester 15-s-Takt sie
+   Runde für Runde.
+   Ohne laufende Wache fragt es Graph nur mit `prevent` (alle
+   `poll_interval_seconds`). Eine Mail des bewachten
    Absenders wird gelöscht - sie landet in "Gelöschte Elemente" und lässt
    sich von dort zurückholen -, wenn sie eine automatische Antwort ist: Sie trägt einen Auto-Antwort-Header (`Auto-Submitted:
    auto-replied`, `X-Autoreply`, `X-Autorespond`, `Precedence:
@@ -467,8 +556,10 @@ Graph-Zugang - unterbricht die Schleife:
    Autorespondern ohne Header, Betreff und Text gleichen der Schleifenmail
    zu `similarity_percent`. Zeitstempel in Betreff und Text stören den
    Vergleich nicht. Alles andere von diesem Absender bleibt liegen, auch
-   eine von Hand geschriebene Antwort auf eine Ticket-Mail. Jeder Fang
-   verlängert die Wache.
+   eine von Hand geschriebene Antwort auf eine Ticket-Mail oder die
+   Auto-Antwort auf die Mail einer Kollegin. Jeder Fang
+   verlängert die Wache. Lässt Graph das Löschen nicht zu, steht das je
+   Mail einmal im Journal.
 3. **Aufräumen** in TANSS: Die schon entstandenen Schleifentickets werden
    ins Originalticket zusammengeführt; dort steht ein interner Kommentar
    "Mailschleife erkannt" mit Absender, zusammengeführten Tickets und den
@@ -508,10 +599,14 @@ Graph-Zugang - unterbricht die Schleife:
      hat (neu, niemandem zugewiesen), die Firma auch (ohne Firma:
      `collect_fallback_company_id`). Es bekommt **keine Leistung und
      bleibt offen**, bis jemand die Schleife abgestellt hat.
-   - Es entsteht erst, wenn ein zweites Schleifenticket zusammenzuführen
-     wäre - fängt die Wache alles im Postfach ab, gibt es keins.
+   - Es entsteht erst, wenn eine zweite Runde der Schleife ein Ticket
+     erzeugt hat - fängt die Wache alles im Postfach ab, gibt es keins.
+     Die Antworten auf die auslösende Mail selbst gehen ins
+     Originalticket, je Adresse eine.
    - Der erste Hinweis "Mailschleife erkannt" steht im Originalticket und
      nennt das Sammelticket; jeder weitere Hinweis steht im Sammelticket.
+     Weitere gibt es nur, wenn eine Mail abgefangen wurde, nicht je
+     Ticket.
    - Ist das Originalticket selbst nur eine automatische Antwort (niemand
      aus dem Haus hat sie ausgelöst, wie bei #262699) und noch offen, wird
      es zum Sammelticket.
@@ -524,14 +619,14 @@ Graph-Zugang - unterbricht die Schleife:
 
 **Vorbeugend löschen** (`prevent = true`, nur mit `intercept`): Dann
 fragt die Wache das Postfach ständig ab, nicht nur während einer Wache,
-und löscht jede automatische Antwort auf eine Mail von TANSS, bevor TANSS
-sie abholt. Erkannt wird sie am Auto-Antwort-Header und am `In-Reply-To`
-mit der Domäne der TANSS-Message-IDs (`tanss_message_domain`, sonst der
-Host der `base_url`). Liegen bleiben Antworten mit Ticketnummer im Betreff
-(TANSS hängt sie ans Ticket, eine Schleife entsteht nicht), Antworten an
-Absender, denen aus TANSS in den 15 Minuten davor jemand geschrieben hat
-(die Abwesenheitsnotiz soll die Kollegin sehen), selbst erzeugte
-Meldungen und die ausgenommenen Absender. In den 60 Tagen bis zum
+und löscht jede automatische Antwort auf eine Eingangsbestätigung, bevor
+TANSS sie abholt. Erkannt wird sie am Auto-Antwort-Header und am
+`In-Reply-To` (oder der übernommenen Message-ID, siehe oben) mit der
+Domäne `tanss_message_domain`, sonst dem Host der `base_url`. Liegen
+bleiben Antworten mit Ticketnummer im Betreff (TANSS hängt sie ans Ticket,
+eine Schleife entsteht nicht), Antworten auf Mails der Kolleg*innen (die
+Abwesenheitsnotiz sollen sie sehen), selbst erzeugte Meldungen und die
+ausgenommenen Absender. In den 60 Tagen bis zum
 14.12.2026 hätte das 406 Mails getroffen, aus denen 42 Tickets bei 11
 Absendern entstanden - jede galt nur einer Eingangsbestätigung. Eine
 Schleife endet damit nach der ersten Runde: Die erste Auto-Antwort auf
@@ -565,9 +660,8 @@ Tickets aus Auto-Antworten (`Auto-Submitted: auto-replied`, `X-Autoreply`
 Graph-Kontingent: Microsoft drosselt ab 10.000 Aufrufen in 10 Minuten je
 App und Postfach (und bei mehr als vier gleichzeitigen) mit HTTP 429 und
 `Retry-After` - eine vorübergehende Bremse, keine Sperre. Die Wache teilt
-sich das Kontingent mit TANSS (gleiche App-Registrierung); bei 15 s sind
-es 40 Abrufe in 10 Minuten - ohne `prevent` nur, solange eine Wache
-läuft, mit `prevent` ständig.
+sich das Kontingent mit TANSS (gleiche App-Registrierung). Mit `prevent`
+sind es 40 Abrufe in 10 Minuten, während einer Wache 120 bis 200.
 
 Wettlauf: TANSS holt das Postfach minütlich ab, die Auto-Antwort kommt
 Sekunden nach der Bestätigung. Liegt die Erkennung ungünstig zum Abholtakt,
@@ -655,7 +749,8 @@ cp config.example.toml config.toml   # Verhalten anpassen (optional)
 ```
 
 - `.env`: `TANSS_BASE_URL`, `TANSS_USERNAME`, `TANSS_PASSWORD`; optional
-  `ANTHROPIC_API_KEY` (Claude) bzw. `LLM_API_KEY` (lokaler Endpunkt).
+  `ANTHROPIC_API_KEY` (Claude) bzw. `LLM_API_KEY` (lokaler Endpunkt) und
+  `SMTP_*` ([Ausfall-Mail](#ausfall-mail)).
 - **Wichtig:** Das Programm sucht `.env`, `config.toml` und `state.db` im
   Projektstamm - das ist das Arbeitsverzeichnis beim Start (systemd setzt
   es über `WorkingDirectory`; beim manuellen Start vorher `cd` in den
@@ -718,7 +813,8 @@ python -m tanss_triage --duplicate 260148  # Duplikatprüfung scharf, auch wenn 
 python -m tanss_triage --mail-ticket 261174 --dry-run # Mail-Ticket testweise aufbereiten (schreibt nichts)
 python -m tanss_triage --mail-ticket 261174  # Mail-Ticket scharf, auch wenn schon bearbeitet
 python -m tanss_triage --graph-check --dry-run  # Graph-Zugang prüfen (legt nichts an)
-python -m tanss_triage --identify 07432994360      # Rufnummernauflösung ansehen
+python -m tanss_triage --smtp-check        # Testmail an die Empfänger der Ausfall-Mail
+python -m tanss_triage --identify 0711000001       # Rufnummernauflösung ansehen
 python -m tanss_triage --mail 356324       # Mail samt Anhängen zeigen (Diagnose)
 ```
 

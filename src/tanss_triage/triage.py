@@ -15,7 +15,7 @@ Beschreibung: Baut aus dem Transkript einer Sprachnachricht per LLM einen
               Antwort ist striktes JSON - bei Claude per Schema erzwungen
               (TRIAGE_SCHEMA); was nicht parsebar ist, führt zu "kein Update"
               statt zu einem kaputten Ticket.
-Letzte Änderung: 2026-12-07
+Letzte Änderung: 2026-12-28
 """
 
 import json
@@ -68,19 +68,83 @@ SUBJECT_RULES = """\
 - Höchstens drei Anliegen, verbunden mit " + ". Einen Zusatzhinweis hängst
   du mit " -> " an."""
 
-# Wie Personen in der Beschreibung heißen (Vorgabe 2026-11-30): beim Namen,
-# nicht "der Anrufer"; ohne Namen grammatisch passend zum Geschlecht.
-PERSON_RULES = """\
+# Aufbau der Beschreibung - gilt für Sprachnachrichten und Mails
+# (Vorgabe 2026-12-17): gegliedert statt Fließtext. Die meldende Person
+# steht im Kontaktblock, nicht mehr im ersten Satz ("Fr. Müller meldet
+# ...", Vorgabe 2026-11-30); beim Namen genannt wird weiterhin jede.
+DESCRIPTION_RULES = """\
+Beschreibung - reiner Text, gegliedert durch Zeilenumbrüche und
+Leerzeilen. Kein Fließtext-Absatz, kein Markdown (keine Sternchen, keine
+Rauten), kein HTML. Der Aufbau, in dieser Reihenfolge:
+
+1. Kernsatz: eine Zeile mit der Sache selbst - was nicht geht oder was
+   gebraucht wird. Nicht "Fr. Müller meldet, dass ..."; wer %(tut)s,
+   steht unten im Kontaktblock.
+2. Nach einer Leerzeile Stichpunkte, jede Zeile beginnt mit "- ": eine
+   Tatsache je Zeile, knapp, ohne Punkt am Ende - Symptom, Fehlermeldung,
+   seit wann, wen oder was es betrifft. Nur was über den Kernsatz
+   hinausgeht.
+3. Mehrere getrennte Anliegen: statt der Stichpunkte eine nummerierte
+   Liste ("1. ", "2. " ...), ein Anliegen je Zeile. Der Kernsatz sagt
+   dann, worum es insgesamt geht ("Fragenkatalog mit 8 Punkten zu EVA.").
+   Ein Stichpunkt oder Listenpunkt hat höchstens 140 Zeichen.
+4. Gehören die Stichpunkte zu verschiedenen Dingen, stehen sie unter
+   Zwischenzeilen, jede nach einer Leerzeile. Erlaubt sind nur
+   "Auswirkung:" (was deshalb nicht geht) und "Bisher:" (was schon
+   versucht oder besprochen wurde) - und nur, wenn %(quelle)s dazu etwas
+   sagt.
+5. Nach einer Leerzeile die Zeile "Gewünscht: ...", wenn der %(person)s
+   etwas Bestimmtes erbittet: Rückruf mit Zeitfenster, Rückmeldung,
+   Termin, Fernwartung.
+6. Nach einer Leerzeile der Kontaktblock, eine Angabe je Zeile, soweit
+   genannt: %(kontakt)s
+%(bezug)s
+Ein kurzes Anliegen bleibt kurz: Kernsatz und Kontaktblock genügen.
+Erfinde keine Stichpunkte, um die Form zu füllen, wiederhole den Kernsatz
+nicht in den Stichpunkten und lass Abschnitte weg, zu denen %(quelle)s
+nichts sagt.
+
+Beispiel für die Form (der Inhalt ist erfunden):
+
+Etikettendrucker an AP 12 druckt seit dem Update nur leere Etiketten.
+
+- Meldung am Drucker: "Medium nicht erkannt"
+- Betrifft nur AP 12, AP 14 druckt normal
+
+Bisher:
+- Drucker neu gestartet, ohne Erfolg
+
+Gewünscht: Rückruf heute ab 14 Uhr
+
+%(personin)s: Frau Meier (Anmeldung)
+Rückruf unter: 07141 141210
+Arbeitsplatz: AP 12
+
+Inhalt der Beschreibung:
+%(inhalt)s
+
 Personen in der Beschreibung:
-- Nenne die Person beim Namen, so wie sie sich nennt oder im Text steht:
-  "Fr. Müller meldet ...", "Dr. Muster bittet ...", "Steffi fragt ..." -
-  nicht "Der %(person)s meldet ...".
-- Nur wenn kein Name fällt, schreibst du "%(person)s" oder "%(personin)s" -
-  passend zum erkennbaren Geschlecht und richtig gebeugt ("Die
-  %(personin)s bittet ...", "Rückruf an den %(person)s"). Ist das
-  Geschlecht nicht erkennbar, bleibt es bei "%(person)s".
-- Dasselbe gilt für die Zeile nach dem Anliegen: "%(personin)s: Frau
-  Müller" statt "%(person)s: Frau Müller"."""
+- Nenne Personen beim Namen, so wie sie sich nennen oder %(stehen)s
+  ("Fr. Dr. Müller", "Hr. Schmidt", "Anna") - nicht "der %(person)s", "die
+  Kollegin", "der Arzt".
+- Wer %(tut)s, steht im Kontaktblock: "%(person)s: ..." oder
+  "%(personin)s: ..." - passend zum erkennbaren Geschlecht; ist es nicht
+  erkennbar, "%(person)s: ...". Fällt kein Name, entfällt die Zeile."""
+
+# Was sich je Quelle unterscheidet.
+VOICEMAIL_DESCRIPTION = {
+    "tut": "anruft", "quelle": "der Anrufer",
+    "person": "Anrufer", "personin": "Anruferin",
+    "stehen": "im Transkript stehen",
+    "kontakt": """"Anrufer: ..." (Name, Funktion), "Rückruf unter: ...",
+   "Arbeitsplatz: ...", "Standort: ...", "Dringlichkeit: ...". Der Name
+   des Anrufers gehört hierher, auch wenn er im Betreff entfällt.
+   "Rückruf unter: ..." nur, wenn der Anrufer selbst die Nummer nennt.""",
+    "bezug": "",
+    "inhalt": """\
+- Nur Informationen aus Transkript und Metadaten, nichts erfinden.
+- Fehlermeldungen, Programm-, Geräte- und Personennamen übernimmst du so,
+  wie sie fallen."""}
 
 # Praxisausfall - gilt für Sprachnachrichten und Mails gleichermaßen.
 OUTAGE_RULES = """\
@@ -95,7 +159,7 @@ Praxisausfall - gesondert kennzeichnen:
   Kartenlesen), solange in EVA weitergearbeitet werden kann. Im Zweifel
   false - ein Fehlalarm macht ein Ticket unnötig dringend.
 - Den Betreff formulierst du wie immer; die Kennzeichnung als
-  Serverausfall setzt das Programm selbst davor."""
+  Praxisausfall setzt das Programm selbst davor."""
 
 SYSTEM_PROMPT_TEMPLATE = """\
 Du bereitest Voicemail-Tickets in einem IT-Ticketsystem (TANSS) auf. Die
@@ -109,7 +173,7 @@ danach, mit genau diesen Feldern:
 
 {
   "betreff": "Ticketbetreff nach den Betreff-Regeln unten",
-  "beschreibung": "strukturierte Zusammenfassung: 1-3 Sätze Anliegen, danach falls vorhanden Zeilen wie 'Anrufer: ...', 'Rückruf unter: ...', 'Dringlichkeit: ...'. Der Name des Anrufers gehört hierher, auch wenn er im Betreff entfällt. Schreibe 'Rückruf unter: ...' nur hinein, wenn der Anrufer selbst die Nummer nennt. Nur Informationen aus Transkript/Metadaten, nichts erfinden. Füge zwischen Anliegen und den Zeilen danach eine Leerzeile ein, sofern du Zeilen danach schreibst.",
+  "beschreibung": "Beschreibung nach den Regeln unten",
   "melder_id": null,
   "praxisausfall": true oder false (Regel unten)
 }
@@ -130,7 +194,7 @@ Betreff-Regeln - so benennt die Hotline ihre Tickets:
 - Wurde nichts gesagt oder ist nichts verständlich, lautet der Betreff
   genau "%(leer)s".
 
-%(personen)s
+%(beschreibung)s
 
 Wenn eine Liste möglicher Ansprechpartner mitgegeben wird und du den Anrufer
 darin sicher wiedererkennst (Name im Transkript passt eindeutig), setze
@@ -184,14 +248,39 @@ def abbreviation_list(extra_abbreviations=None):
     return ", ".join(kuerzel)
 
 
+def description_rules(source):
+    """Die Regeln zum Aufbau der Beschreibung für eine Quelle
+    (VOICEMAIL_DESCRIPTION oder die der Mail-Triage)."""
+    return DESCRIPTION_RULES % source
+
+
+# Markdown-Fettdruck, falls das LLM ihn trotz Verbot setzt. Einzelne
+# Sternchen bleiben: Systemmeldungen tragen sie wörtlich ("*ALERT* ...").
+_BOLD = re.compile(r"\*\*(.+?)\*\*")
+_BULLET = re.compile(r"(?m)^[ \t]*[*\u2022\u2013][ \t]+")
+
+
+def tidy_description(text):
+    """Glättet die Beschreibung des LLM, ohne am Inhalt zu rühren:
+    Leerraum am Zeilenende, mehr als eine Leerzeile, Markdown-Fettdruck
+    und fremde Aufzählungszeichen ("* ", "\u2022 ") - TANSS zeigt die
+    Beschreibung als reinen Text."""
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = _BOLD.sub(r"\1", text)
+    text = _BULLET.sub("- ", text)
+    lines = [line.rstrip() for line in text.split("\n")]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
 def build_system_prompt(extra_abbreviations=None):
     """Setzt den Systemprompt für Sprachnachrichten zusammen."""
     rules = SUBJECT_RULES % {
         "quelle": "das Transkript", "ausgeschrieben": "ausspricht",
         "fallen": "im Transkript fallen",
         "kuerzel": abbreviation_list(extra_abbreviations)}
-    persons = PERSON_RULES % {"person": "Anrufer", "personin": "Anruferin"}
-    return SYSTEM_PROMPT_TEMPLATE % {"regeln": rules, "personen": persons,
+    return SYSTEM_PROMPT_TEMPLATE % {"regeln": rules,
+                                     "beschreibung": description_rules(
+                                         VOICEMAIL_DESCRIPTION),
                                      "leer": EMPTY_TRANSCRIPT_SUBJECT,
                                      "ausfall": OUTAGE_RULES}
 
@@ -264,7 +353,7 @@ def parse_triage_json(text):
     if data is None:
         return None
     betreff = str(data.get("betreff") or "").strip()
-    beschreibung = str(data.get("beschreibung") or "").strip()
+    beschreibung = tidy_description(str(data.get("beschreibung") or ""))
     if not betreff or not beschreibung:
         return None
     shortened = shorten_subject(betreff)

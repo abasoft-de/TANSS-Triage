@@ -7,7 +7,7 @@ Beschreibung: Prüft die Zuordnung von Mail-Tickets aus dem EVA-Formular:
               Felder auslesen, Firma per KUBEZ (eindeutig, nicht gesperrt),
               Person per Namensfeld, den Schutz schon zugeordneter Tickets,
               Fehler und dry-run.
-Letzte Änderung: 2026-12-04
+Letzte Änderung: 2026-12-23
 """
 
 from tanss_triage.config import Config
@@ -22,8 +22,8 @@ LABELS = ["Kubez aus System"]
 NAME_LABELS = ["Name"]
 # So kommt eine Mail aus dem EVA-Supportformular bei TANSS an.
 FORM_TEXT = ("WARNUNG: EXTERNE NACHRICHT - Bitte seien Sie vorsichtig!\n"
-             "Praxis: Kundenkürzel GOLREU\nKubez aus System: GOLREU\n"
-             "EIO aus System: 304\nName: Dr. Rozak\n"
+             "Praxis: Kundenkürzel MUSTER\nKubez aus System: MUSTER\n"
+             "EIO aus System: 100\nName: Dr. Testarzt\n"
              "Telefon: 0711 000000\nE-Mail: praxis@beispiel.example\n"
              "Nachricht:\nFrau Muster bitte als Nebenbetriebsstätte "
              "deaktivieren.\n")
@@ -31,7 +31,7 @@ EMPTY_FORM_TEXT = ("Praxis: Gemeinschaftspraxis Beispielstadt\n"
                    "Kubez aus System:\nEIO aus System: 0\n"
                    "Name: Erika Beispiel\nNachricht:\nFrage zum DMP.\n")
 FREE_TEXT = ("Hallo zusammen,\nder Drucker am Empfang druckt nicht.\n"
-             "Viele Grüße\nDr. Rozak\n")
+             "Viele Grüße\nDr. Testarzt\n")
 MAIL = {"mail_id": 900, "sender": "kunde@tele-x.abasoft-gmbh.de",
         "subject": "Abschaltung Frau Muster", "text": FORM_TEXT,
         "inbound": "Y", "headers": {}}
@@ -39,9 +39,9 @@ TICKET = {"id": 5010, "title": "Abschaltung Frau Muster",
           "content": FORM_TEXT, "companyId": 0, "statusId": 1,
           "remitterId": 0, "linkTypeId": 0, "linkId": 0}
 CONTACTS = {2457: [
-    {"id": 5166, "vorname": "Matthias", "nachname": "Rozak",
+    {"id": 5166, "vorname": "Max", "nachname": "Testarzt",
      "funktion": "Arzt", "email": ""},
-    {"id": 2145, "vorname": "Lea", "nachname": "o'Connor", "funktion": "",
+    {"id": 2145, "vorname": "Lea", "nachname": "o'Muster", "funktion": "",
      "email": ""}]}
 
 
@@ -66,7 +66,7 @@ def make_assigner(tmp_path, client=None, mail=MAIL, companies=None,
     cfg.dry_run = dry_run
     cfg.mail_assignment.enabled = enabled
     if companies is None:
-        companies = {"GOLREU": [{"ID": 2457, "sperre": "N"}]}
+        companies = {"MUSTER": [{"ID": 2457, "sperre": "N"}]}
     if contacts is None:
         contacts = CONTACTS
     lookups = []
@@ -94,12 +94,12 @@ def make_assigner(tmp_path, client=None, mail=MAIL, companies=None,
 # -- Felder auslesen
 
 def test_extract_kubez_reads_the_form_field():
-    assert extract_kubez(FORM_TEXT, LABELS) == "GOLREU"
+    assert extract_kubez(FORM_TEXT, LABELS) == "MUSTER"
 
 
 def test_extract_kubez_keeps_branch_suffix_and_uppercases():
-    assert extract_kubez("Kubez aus System: schaal-hdh\n", LABELS) \
-        == "SCHAAL-HDH"
+    assert extract_kubez("Kubez aus System: muster-nord\n", LABELS) \
+        == "MUSTER-NORD"
 
 
 def test_empty_field_does_not_reach_into_the_next_line():
@@ -107,12 +107,12 @@ def test_empty_field_does_not_reach_into_the_next_line():
 
 
 def test_extract_kubez_handles_crlf():
-    assert extract_kubez("Kubez aus System: GOLREU\r\nEIO aus System: 3",
-                         LABELS) == "GOLREU"
+    assert extract_kubez("Kubez aus System: MUSTER\r\nEIO aus System: 3",
+                         LABELS) == "MUSTER"
 
 
 def test_text_without_field_has_no_kubez():
-    assert extract_kubez("Bitte rufen Sie uns an, GOLREU.", LABELS) == ""
+    assert extract_kubez("Bitte rufen Sie uns an, MUSTER.", LABELS) == ""
 
 
 def test_form_mail_is_recognized_by_the_kubez_field():
@@ -122,7 +122,7 @@ def test_form_mail_is_recognized_by_the_kubez_field():
 
 
 def test_extract_form_name():
-    assert extract_form_name(FORM_TEXT, NAME_LABELS) == "Dr. Rozak"
+    assert extract_form_name(FORM_TEXT, NAME_LABELS) == "Dr. Testarzt"
     assert extract_form_name("Name:\nTelefon: 1", NAME_LABELS) == ""
     # "Praxis-Name:" ist nicht das Namensfeld
     assert extract_form_name("Praxis-Name: Hausarztzentrum", NAME_LABELS) \
@@ -147,12 +147,12 @@ def test_form_ticket_gets_company_and_person(tmp_path):
     assert update["title"] == TICKET["title"]
     assert update["content"] == FORM_TEXT
     assert assigner.state.detail(item_key(5010)) \
-        == "Firma GOLREU, Person Matthias Rozak"
+        == "Firma MUSTER, Person Max Testarzt"
 
 
 def test_unknown_name_leaves_the_company_link(tmp_path):
     client = FakeClient()
-    text = FORM_TEXT.replace("Dr. Rozak", "Fr. Polizzotto")
+    text = FORM_TEXT.replace("Dr. Testarzt", "Fr. Unbekannt")
     make_assigner(tmp_path, client,
                   mail=dict(MAIL, text=text)).process_ticket(5010)
 
@@ -177,7 +177,7 @@ def test_company_already_set_still_gets_the_person(tmp_path):
 def test_other_company_is_kept_and_its_contacts_are_used(tmp_path):
     # Kolleg*innen haben die Zweigstelle gewählt - die bleibt.
     ticket = dict(TICKET, companyId=273)
-    contacts = {273: [{"id": 9001, "vorname": "", "nachname": "Rozak",
+    contacts = {273: [{"id": 9001, "vorname": "", "nachname": "Testarzt",
                        "funktion": "", "email": ""}]}
     client = FakeClient(ticket)
     make_assigner(tmp_path, client, contacts=contacts).process_ticket(5010)
@@ -227,7 +227,7 @@ def test_unknown_kubez_changes_nothing(tmp_path):
 
 def test_ambiguous_kubez_changes_nothing(tmp_path):
     client = FakeClient()
-    companies = {"GOLREU": [{"ID": 2457, "sperre": "N"},
+    companies = {"MUSTER": [{"ID": 2457, "sperre": "N"},
                             {"ID": 2458, "sperre": "N"}]}
     make_assigner(tmp_path, client, companies=companies).process_ticket(5010)
     assert client.updates == []
@@ -235,7 +235,7 @@ def test_ambiguous_kubez_changes_nothing(tmp_path):
 
 def test_blocked_duplicate_does_not_count(tmp_path):
     client = FakeClient()
-    companies = {"GOLREU": [{"ID": 17, "sperre": "Y"},
+    companies = {"MUSTER": [{"ID": 17, "sperre": "Y"},
                             {"ID": 2457, "sperre": "N"}]}
     make_assigner(tmp_path, client, companies=companies).process_ticket(5010)
     assert client.updates[0][1]["companyId"] == 2457
@@ -243,7 +243,7 @@ def test_blocked_duplicate_does_not_count(tmp_path):
 
 def test_only_blocked_company_changes_nothing(tmp_path):
     client = FakeClient()
-    companies = {"GOLREU": [{"ID": 2457, "sperre": "Y"}]}
+    companies = {"MUSTER": [{"ID": 2457, "sperre": "Y"}]}
     make_assigner(tmp_path, client, companies=companies).process_ticket(5010)
     assert client.updates == []
 

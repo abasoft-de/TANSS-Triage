@@ -5,7 +5,7 @@ Autor: SO, (c) abasoft GmbH 2026-09-10
 Datei: test_assigner.py
 Beschreibung: Prüft die Zuordnungsregeln gegen nachgebaute Antworten von
               POST /api/v1/phoneCalls/identify.
-Letzte Änderung: 2026-09-10
+Letzte Änderung: 2026-12-23
 """
 
 from tanss_triage.assigner import decide_assignment
@@ -22,7 +22,8 @@ def _single_company(_employee_id):
 
 def test_unique_company_is_assigned():
     content = _identify("COMPANY", [
-        {"type": "COMPANY", "id": 654, "name": "Schaal", "charsLeftOut": 3}])
+        {"type": "COMPANY", "id": 654, "name": "Praxis Muster",
+         "charsLeftOut": 3}])
     assignment = decide_assignment(content, _single_company)
     assert assignment.company_id == 654
     assert assignment.remitter_id is None
@@ -38,7 +39,7 @@ def test_multiple_companies_no_assignment():
 
 def test_employee_with_direct_number_becomes_remitter():
     content = _identify("EMPLOYEE", [
-        {"type": "EMPLOYEE", "id": 42, "name": "Duft, Petra",
+        {"type": "EMPLOYEE", "id": 42, "name": "Beispiel, Petra",
          "companyId": 94, "charsLeftOut": 0}])
     assignment = decide_assignment(content, _single_company)
     assert assignment.company_id == 94

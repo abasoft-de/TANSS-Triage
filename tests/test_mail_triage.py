@@ -8,7 +8,7 @@ Beschreibung: Prüft die Aufbereitung von Mail-Tickets: Prompt-Aufbau,
               Systemabsender, ausgenommene Firma), den Überschreib-Schutz
               je Feld, das Urteil "automatisch" und das Verhalten bei
               Fehlern und im dry-run.
-Letzte Änderung: 2026-12-07
+Letzte Änderung: 2026-12-28
 """
 
 import json
@@ -64,7 +64,7 @@ SYSTEM_TEXT = (
     "Content-Disposition: attachment; filename=\"SystemReport.xml\"\n\n"
     + "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4NCjw/eG1sLXN0eWxl\n"
     * 3 + "ZXJh\n--part--\n")
-SYSTEM_SUBJECT = ("SRV : RMManager ID : EWBT011040 EVT: 00200 TXT: Battery "
+SYSTEM_SUBJECT = ("SRV : RMManager ID : EWXX000001 EVT: 00200 TXT: Battery "
                   "voltage 'BATT 3.0V' low warning : 0.72 Volt")
 SYSTEM_MAIL = {"mail_id": 901, "sender": "muster@tele-x.abasoft-gmbh.de",
                "subject": SYSTEM_SUBJECT, "text": SYSTEM_TEXT, "inbound": "Y",
@@ -165,10 +165,51 @@ def test_system_prompt_shares_subject_rules_and_names_people():
     prompt = build_mail_system_prompt(["Hybrid-DRG"])
     assert "Telegrammstil" in prompt and "Hybrid-DRG" in prompt
     assert "auch wenn die Mail sie ausschreibt" in prompt
-    assert '"Absender" oder "Absenderin"' in prompt
-    assert "Fr. Müller meldet" in prompt
     assert "Bezug: Ticket #257317" in prompt
     assert "[geschwärzt]" in prompt
+    assert "%(" not in prompt
+
+
+def test_system_prompt_asks_for_a_structured_description():
+    """Vorgabe 17.12.2026: gegliedert statt Fließtext. Wer schreibt, steht
+    im Kontaktblock - beim Namen genannt wird weiterhin jede Person."""
+    prompt = build_mail_system_prompt()
+    assert "1-3 Sätze" not in prompt
+    for part in ("1. Kernsatz", 'beginnt mit "- "', "nummerierte\n   Liste",
+                 '"Auswirkung:"', '"Bisher:"', '"Gewünscht: ..."',
+                 "Kontaktblock", "kein Markdown", "Ein kurzes Anliegen "
+                 "bleibt kurz"):
+        assert part in prompt, part
+    assert 'Nicht "Fr. Müller meldet, dass ..."; wer schreibt,' in prompt
+    assert '"Absender: ..." oder\n  "Absenderin: ..."' in prompt
+    assert 'nicht "der Absender"' in prompt
+    assert "\nAbsenderin: Frau Meier (Anmeldung)\n" in prompt     # Beispiel
+    # Systemmeldungen: dieselbe Form, Geräteblock statt Kontaktblock
+    assert "dieselbe Form wie oben" in prompt
+    assert 'die Zeile "Meldung:" und darunter' in prompt
+    assert "hat höchstens 140 Zeichen" in prompt
+    # #263009: aus "*ALERT*" im Text wurde "Schweregrad: ALERT"
+    assert "nicht aus\n  einem Wort im Text ableiten" in prompt
+
+
+def test_description_of_the_llm_is_tidied():
+    reply = json.dumps({
+        "art": "mensch", "betreff": "Drucker druckt nicht",
+        "beschreibung": "**Drucker druckt nicht.**  \r\n\n\n\n"
+                        "* Seit heute\n\u2022 Nur AP 12 \n\n\n"
+                        "Absenderin: Frau Meier",
+        "melder_id": None, "praxisausfall": False})
+    assert parse_mail_triage(reply).beschreibung == (
+        "Drucker druckt nicht.\n\n- Seit heute\n- Nur AP 12\n\n"
+        "Absenderin: Frau Meier")
+    # einzelne Sternchen gehören zur Meldung und bleiben
+    reply = json.dumps({
+        "art": "systemmeldung", "betreff": "",
+        "beschreibung": "Gateway meldet Ausfall.\n\nMeldung:\n"
+                        "*ALERT* Gateway 'Gateway' is Down",
+        "melder_id": None, "praxisausfall": False})
+    assert parse_mail_triage(reply).beschreibung.endswith(
+        "Meldung:\n*ALERT* Gateway 'Gateway' is Down")
 
 
 def test_user_prompt_drops_banner_and_form_header():
@@ -580,7 +621,7 @@ def test_outage_mail_gets_prefix_dates_and_tag(tmp_path):
     triager, client, state = _triager(tmp_path, FakeLlm(OUTAGE_ANSWER))
     triager.process_ticket(5010)
     (_, update), = client.updates
-    assert update["title"] == ("SERVERAUSFALL !! Server nicht erreichbar, "
+    assert update["title"] == ("PRAXISAUSFALL !! Server nicht erreichbar, "
                                "EVA startet nicht")
     assert update["dueDate"] == update["deadlineDate"] == int(STAMP_TIME)
     assert client.added_tags == [53]            # DRINGEND

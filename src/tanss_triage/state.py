@@ -12,7 +12,7 @@ Beschreibung: Merkt sich in einer SQLite-Datei, welche Audio-Quellen schon
               "dup:260148" (Duplikatprüfung eines Tickets).
               Fehlversuche werden gezählt, damit eine kaputte Datei nicht
               endlos wiederholt wird.
-Letzte Änderung: 2026-12-10
+Letzte Änderung: 2026-12-23
 """
 
 import sqlite3
@@ -109,7 +109,8 @@ class State:
                 (str(item_key),)).fetchone()
         return row[0] < MAX_ATTEMPTS
 
-    def failed_tickets(self, prefix, min_age_seconds=0):
+    def failed_tickets(self, prefix, min_age_seconds=0,
+                       max_attempts=MAX_ATTEMPTS):
         """Ticket-IDs fehlgeschlagener Einträge, die noch einen Versuch haben.
 
         Nur Schlüssel mit dem Präfix (z. B. "dup:") und nur solche, deren
@@ -122,7 +123,7 @@ class State:
                 "SELECT ticket_id FROM processed WHERE status = 'failed' "
                 "AND attempts < ? AND processed_at <= ? "
                 "AND substr(item_key, 1, ?) = ?",
-                (MAX_ATTEMPTS, int(time.time()) - int(min_age_seconds),
+                (max_attempts, int(time.time()) - int(min_age_seconds),
                  len(prefix), prefix)).fetchall()
         return [row[0] for row in rows]
 

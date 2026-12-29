@@ -15,7 +15,7 @@ Beschreibung: Vergleicht zwei Mailtexte darauf, ob sie "dieselbe Mail noch
               Verglichen wird wortweise; das ist bei Texten
               von einigen tausend Zeichen schnell genug und unempfindlich
               gegen Umbrüche.
-Letzte Änderung: 2026-12-15
+Letzte Änderung: 2026-12-23
 """
 
 import difflib
@@ -33,7 +33,7 @@ RAW_LIMIT = 40000
 # Kurze Zahlen samt Datums-/Uhrzeit-Trennern und angehängter Einheit:
 # "30.11.2026", "17:25:03", "2026-11-30", "23,5", "24C", "002". Nicht
 # erfasst: Ziffernfolgen ab fünf Stellen (Seriennummern) und Ziffern in
-# einem Wort ("EWCR003854", "X21015TCVQDD915") - das sind Kennungen.
+# einem Wort ("EWXX000001", "X00000XXXX000") - das sind Kennungen.
 NUMBERS = re.compile(
     r"(?<![A-Za-z0-9])\d{1,4}(?:[.:/,\-]\d{1,4})*[A-Za-z°%]{0,2}"
     r"(?![A-Za-z0-9])")

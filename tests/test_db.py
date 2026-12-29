@@ -7,7 +7,7 @@ Beschreibung: Prüft die Nachbearbeitung der Datenbankabfragen ohne
               Datenbank: das Mail-Datum aus dem Date-Header und die
               Zeilen von ticket_messages, die Empfängersuche der
               Schleifen-Wache (Abfrage gefälscht).
-Letzte Änderung: 2026-12-03
+Letzte Änderung: 2026-12-23
 """
 
 from tanss_triage import db
@@ -77,10 +77,10 @@ def test_companies_by_kubez_asks_for_the_exact_kubez(monkeypatch):
         return [{"ID": 2457, "sperre": "N"}]
 
     monkeypatch.setattr(db, "_query", fake_query)
-    assert db.companies_by_kubez(Config().db, " GOLREU ") == [
+    assert db.companies_by_kubez(Config().db, " MUSTER ") == [
         {"ID": 2457, "sperre": "N"}]
     assert calls == [("SELECT ID, sperre FROM firmen WHERE displayID = %s",
-                      ("GOLREU",))]
+                      ("MUSTER",))]
     # ohne Kürzel keine Abfrage
     assert db.companies_by_kubez(Config().db, "") == []
     assert len(calls) == 1
@@ -91,7 +91,7 @@ def test_company_contacts_reads_active_contacts_of_the_company(monkeypatch):
 
     def fake_query(db_cfg, sql, params):
         calls.append((" ".join(sql.split()), params))
-        return [{"id": 5166, "vorname": "Matthias", "nachname": "Rozak",
+        return [{"id": 5166, "vorname": "Max", "nachname": "Testarzt",
                  "funktion": "Arzt", "email": ""}]
 
     monkeypatch.setattr(db, "_query", fake_query)

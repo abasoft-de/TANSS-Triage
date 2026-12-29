@@ -8,10 +8,11 @@ Beschreibung: Konfiguration von TANSS-Triage. Secrets kommen aus der .env
               werden relativ zum Projektstamm gesucht, damit ein systemd-Dienst
               und ein manueller Aufruf dieselben Werte sehen. check() liefert
               Klartextfehler statt Ausnahmen beim Laden.
-Letzte Änderung: 2026-12-16
+Letzte Änderung: 2026-12-28
 """
 
 import os
+import re
 from dataclasses import dataclass, field
 
 try:
@@ -25,6 +26,11 @@ from dotenv import load_dotenv
 # oder Arbeitsverzeichnis) - NICHT relativ zu dieser Datei rechnen: nach
 # "pip install ." liegt sie in site-packages und zeigt ins Leere.
 from . import BASE_DIR
+
+
+# Protokolle für SMTP_PROTOCOL und ihr üblicher Port
+SMTP_PORTS = {"TLS": 587, "SSL": 465, "RAW": 25}
+MAIL_ADDRESS = re.compile(r"[^\s@<>,;\"]+@[^\s@<>,;\"]+")
 
 
 @dataclass
@@ -105,9 +111,37 @@ class OutageConfig:
     enabled: bool = True
     # Auch Mail-Tickets prüfen (Mail-Triage); Systemmeldungen zählen nie.
     mail_tickets: bool = True
-    title_prefix: str = "SERVERAUSFALL !! "
+    title_prefix: str = "PRAXISAUSFALL !! "
     tag_id: int = 53
     tag_name: str = "DRINGEND"      # nur fürs Log
+    # Empfänger der Ausfall-Mail (outage_mail.py); leer = keine Mail. Das
+    # SMTP-Konto steht in der .env (SmtpConfig).
+    mail_recipients: list = field(default_factory=list)
+
+
+@dataclass
+class SmtpConfig:
+    # SMTP-Konto für die Ausfall-Mail - alles aus der .env (SMTP_HOST,
+    # SMTP_PORT, SMTP_PROTOCOL, SMTP_USERNAME, SMTP_PASSWORD, SMTP_FROM),
+    # nichts aus der config.toml.
+    host: str = ""
+    port: str = ""                  # leer = üblicher Port des Protokolls
+    protocol: str = "TLS"           # TLS (STARTTLS), SSL oder RAW
+    username: str = ""              # leer = ohne Anmeldung
+    password: str = ""
+    sender: str = ""                # leer = username
+    timeout: float = 20.0
+
+    def resolved_port(self):
+        """Der Port als Zahl; 0, wenn er unbrauchbar ist."""
+        if not self.port:
+            return SMTP_PORTS.get(self.protocol, 0)
+        port = int(self.port) if re.fullmatch(r"[0-9]{1,5}",
+                                              self.port) else 0
+        return port if port <= 65535 else 0
+
+    def resolved_sender(self):
+        return self.sender or self.username
 
 
 @dataclass
@@ -169,9 +203,9 @@ class MailTriageConfig:
 @dataclass
 class MailAssignmentConfig:
     # Mail-Tickets aus dem EVA-Formular, ohne LLM (mail_assignment.py):
-    # Firma per KUBEZ ("Kubez aus System: GOLREU" -> firmen.displayID,
+    # Firma per KUBEZ ("Kubez aus System: MUSTER" -> firmen.displayID,
     # solange das Ticket keiner Firma gehört) und Person per Namensfeld
-    # ("Name: Dr. Rozak" -> Ansprechpartner der Firma).
+    # ("Name: Dr. Testarzt" -> Ansprechpartner der Firma).
     enabled: bool = True
     # Feldnamen, in dieser Reihenfolge gesucht. Das KUBEZ-Feld kennzeichnet
     # zugleich die Formular-Mail.
@@ -294,14 +328,15 @@ class MailLoopConfig:
     intercept: bool = False
     # Vorbeugend löschen (nur mit intercept): Das Postfach wird ständig
     # abgefragt, nicht nur während einer Wache. Gelöscht wird jede
-    # automatische Antwort auf eine Mail von TANSS (In-Reply-To aus
-    # tanss_message_domain) ohne Ticketnummer im Betreff - es sei denn, aus
-    # TANSS hat in den 15 Minuten davor jemand an den Absender geschrieben.
-    # Solche Antworten gelten der Eingangsbestätigung und würden nur ein
-    # neues Ticket samt Bestätigung erzeugen - den Beginn einer Schleife.
+    # automatische Antwort auf eine Eingangsbestätigung (In-Reply-To oder
+    # eigene Message-ID aus tanss_message_domain) ohne Ticketnummer im
+    # Betreff: Sie würde nur ein neues Ticket samt Bestätigung erzeugen -
+    # den Beginn einer Schleife. Antworten auf Mails der Kolleg*innen
+    # bleiben, die tragen eine andere Domäne (@tanss-openjdk).
     prevent: bool = False
-    # Domäne der Message-IDs, die TANSS vergibt; leer = Host der
-    # [tanss] base_url.
+    # Domäne der Message-IDs von Eingangsbestätigungen; leer = Host der
+    # [tanss] base_url. Daran erkennt die Wache auch, ob eine Auto-Antwort
+    # eine Runde der Schleife ist.
     tanss_message_domain: str = ""
     # Ordner, den TANSS abholt (bekannter Name wie "inbox" oder Ordner-ID).
     folder: str = "inbox"
@@ -315,6 +350,10 @@ class MailLoopConfig:
     # es 40 Abrufe in 10 Minuten.
     detect_interval_seconds: int = 15
     poll_interval_seconds: int = 15
+    # Postfach-Abruf, solange eine Wache läuft: Dann ist die nächste
+    # Schleifenmail schon unterwegs, und mit 15 s käme ihr TANSS etwa jedes
+    # vierte Mal zuvor. 5 s sind 120 Abrufe in 10 Minuten.
+    watch_poll_seconds: int = 5
     tanss_fetch_seconds: int = 60
     # Dauer einer Wache; jeder Fang verlängert sie um diese Zeit.
     watch_minutes: int = 10
@@ -420,6 +459,7 @@ class Config:
     assignment: AssignmentConfig = field(default_factory=AssignmentConfig)
     departments: DepartmentConfig = field(default_factory=DepartmentConfig)
     outage: OutageConfig = field(default_factory=OutageConfig)
+    smtp: SmtpConfig = field(default_factory=SmtpConfig)
     duplicates: DuplicatesConfig = field(default_factory=DuplicatesConfig)
     mail_triage: MailTriageConfig = field(default_factory=MailTriageConfig)
     mail_assignment: MailAssignmentConfig = field(
@@ -460,6 +500,8 @@ class Config:
         if self.polling.interval_seconds < 5:
             problems.append("[polling] interval_seconds muss mindestens 5 "
                             "sein, nicht %r." % self.polling.interval_seconds)
+        if self.outage.enabled and self.outage.mail_recipients:
+            problems.extend(self.smtp_problems())
         if (self.mail_loop.enabled and self.mail_loop.prevent
                 and not self.mail_loop.intercept):
             problems.append("[mail_loop] prevent = true braucht intercept = "
@@ -479,6 +521,46 @@ class Config:
                                 "(tanss_fetch_seconds = %r) sein, sonst holt "
                                 "TANSS die Schleifenmail zuerst."
                                 % (poll, fetch))
+            if not 3 <= self.mail_loop.watch_poll_seconds <= max(poll, 3):
+                problems.append("[mail_loop] watch_poll_seconds (%r) muss "
+                                "zwischen 3 und poll_interval_seconds (%r) "
+                                "liegen."
+                                % (self.mail_loop.watch_poll_seconds, poll))
+        return problems
+
+    def smtp_problems(self):
+        """Was für die Ausfall-Mail fehlt (leer = vollständig)."""
+        problems = []
+        recipients = self.outage.mail_recipients
+        if not isinstance(recipients, list) or not recipients:
+            problems.append("[outage] mail_recipients muss eine Liste sein, "
+                            "z. B. [\"name@example.de\"].")
+            recipients = []
+        for address in recipients:
+            if (not isinstance(address, str)
+                    or not MAIL_ADDRESS.fullmatch(address)):
+                problems.append("[outage] mail_recipients: %r ist keine "
+                                "Mailadresse." % (address,))
+            elif address.lower() == self.graph.mailbox.lower():
+                problems.append("[outage] mail_recipients: %s holt TANSS ab "
+                                "- jede Ausfall-Mail würde ein Ticket."
+                                % address)
+        smtp = self.smtp
+        if not smtp.host:
+            problems.append("SMTP_HOST fehlt in der .env - nötig für "
+                            "[outage] mail_recipients.")
+        if smtp.protocol not in SMTP_PORTS:
+            problems.append("SMTP_PROTOCOL muss TLS, SSL oder RAW sein, "
+                            "nicht %r." % smtp.protocol)
+        elif not smtp.resolved_port():
+            problems.append("SMTP_PORT muss zwischen 1 und 65535 liegen, "
+                            "nicht %r." % smtp.port)
+        if bool(smtp.username) != bool(smtp.password):
+            problems.append("SMTP_USERNAME und SMTP_PASSWORD gehören "
+                            "zusammen - nur eins davon ist gesetzt.")
+        if not MAIL_ADDRESS.fullmatch(smtp.resolved_sender()):
+            problems.append("SMTP_FROM fehlt oder ist keine Mailadresse "
+                            "(nötig, wenn SMTP_USERNAME keine ist).")
         return problems
 
     def graph_problems(self):
@@ -556,6 +638,16 @@ def load_config(config_path=None, env_path=None):
         "TANSS_BASE_URL", cfg.tanss.base_url).rstrip("/")
     cfg.tanss.username = os.environ.get("TANSS_USERNAME", "")
     cfg.tanss.password = os.environ.get("TANSS_PASSWORD", "")
+
+    # Das SMTP-Konto nur aus der Umgebung - nie aus der config.toml.
+    smtp = cfg.smtp
+    smtp.host = os.environ.get("SMTP_HOST", "").strip()
+    smtp.port = os.environ.get("SMTP_PORT", "").strip()
+    smtp.protocol = (os.environ.get("SMTP_PROTOCOL", "").strip().upper()
+                     or "TLS")
+    smtp.username = os.environ.get("SMTP_USERNAME", "").strip()
+    smtp.password = os.environ.get("SMTP_PASSWORD", "")
+    smtp.sender = os.environ.get("SMTP_FROM", "").strip()
 
     # Der Key hängt am Provider: anthropic nimmt ANTHROPIC_API_KEY,
     # openai_compatible nimmt LLM_API_KEY (viele lokale Endpunkte brauchen

@@ -5,6 +5,78 @@ Alle nennenswerten Änderungen an TANSS-Triage stehen in dieser Datei.
 Das Format folgt [Keep a Changelog](https://keepachangelog.com/de/1.1.0/),
 die Versionierung folgt [SemVer](https://semver.org/lang/de/) (x.y.z).
 
+## [Unveröffentlicht]
+
+### Geändert
+
+- **Gegliederte Ticketbeschreibung** (Sprachnachricht und Mail): statt
+  eines Fließtext-Absatzes ein Kernsatz, darunter Stichpunkte (mehrere
+  Anliegen nummeriert, je Punkt höchstens 140 Zeichen), bei Bedarf die
+  Zwischenzeilen "Auswirkung:" und "Bisher:", die Zeile "Gewünscht: ..."
+  und der Kontaktblock. Wer sich meldet, steht im Kontaktblock statt im
+  ersten Satz ("Fr. Müller meldet ..."). Systemmeldungen bekommen dieselbe Form mit Geräteblock und
+  "Meldung:" am Ende; "Schweregrad:" nur, wenn die Meldung ihn als
+  solchen nennt. Die Regeln stehen einmal im Code
+  (`triage.DESCRIPTION_RULES`); `tidy_description` entfernt mehrfache
+  Leerzeilen, Markdown-Fettdruck und fremde Aufzählungszeichen. Bestehende
+  Tickets bleiben, wie sie sind.
+- **Postfach-Abruf während einer Wache alle 5 s** (`[mail_loop]
+  watch_poll_seconds`) statt 15 s und in leicht wechselndem Abstand. Traf
+  die Auto-Antwort regelmäßig kurz vor dem Abruf von TANSS ein, lief die
+  Schleife trotz Postfach-Zugriff weiter - in der Simulation 59 Tickets je
+  Stunde.
+- **Ein Hinweis-Kommentar statt vieler:** Was sich ansammelt, bis der
+  Worker an der Reihe ist, steht in einem Kommentar (#261188 bekam drei);
+  weitere gibt es nur für abgefangene Mails, nicht je Ticket. Scheitert
+  das Löschen im Postfach, steht das je Mail einmal im Journal (566 Zeilen
+  am 15.12.2026), und der Hinweis sagt, dass die Schleife weiterläuft.
+- **"PRAXISAUSFALL !! ..." statt "SERVERAUSFALL !! ..."** im Betreff der
+  Tickets: Erkannt wird, dass die Praxis nicht arbeiten kann, nicht der
+  Ausfall des Servers. Beim Update `[outage] title_prefix` in der
+  `config.toml` anpassen, sonst gilt dort weiter das alte Präfix.
+- **Keine Kundendaten mehr im Projekt:** Beispiele in Doku, Kommentaren,
+  Prompts und Tests nennen nur noch erfundene Praxen, Personen,
+  Rufnummern, Adressen und Seriennummern.
+
+### Hinzugefügt
+
+- **Ausfall-Mail:** Erkennt das Programm einen Praxisausfall, schickt es
+  eine Mail "TANSS-Triage: Praxisausfall bei <KUBEZ>" an `[outage]
+  mail_recipients` (leer = aus) - formatiert, mit reinem Text als Ersatz,
+  eine je Ticket. Das SMTP-Konto steht in der `.env`
+  (`SMTP_*`; TLS, SSL oder RAW). `--smtp-check` verschickt eine Testmail
+  mit Link zu einem Testticket.
+- **Simulation von Mailschleifen** (`tests/loop_simulation.py`): TANSS,
+  Postfach und Autoresponder nachgebildet, Wache und
+  Auto-Antwort-Erledigung echt, mit verschiedenen Taktlagen.
+- **Langsame Mailschleifen:** Dauert eine Runde länger als `watch_minutes`,
+  sah jede Wache nur ein Ticket und erkannte nichts. Jetzt macht die
+  dritte Auto-Antwort in Folge (binnen 6 Stunden, ohne anderes Ticket und
+  ohne Mail aus TANSS dazwischen) die Schleife.
+- **Vorbeugend löschen auch bei Confixx:** Dessen Autoresponder setzt
+  kein `In-Reply-To`, übernimmt aber die Message-ID der
+  Eingangsbestätigung als eigene. Daran erkennt ihn die Wache jetzt vor
+  dem ersten Ticket.
+
+### Behoben
+
+- **Falsche Mailschleifen:** Die Wache zählte Mails, statt zu prüfen,
+  worauf sie antworten. Am 22.12.2026 wurden so zwei Abwesenheitsnotizen
+  auf dieselbe Mail einer Kollegin (#262408) zum
+  "Mailschleifen-Sammelticket" #263253. Eine Runde ist jetzt nur, was auf
+  eine Eingangsbestätigung antwortet. Ohne Auto-Antwort-Header braucht es
+  drei gleichartige Mails statt zwei: In 9.856 echten Mails seit Juli hielt
+  die Wache 17 doppelt geschickte Mails ("Unterzeichneter
+  Wartungsvertrag", "IK-Zeichen") für Schleifen, jetzt keine mehr.
+- **Sammelticket trotz gestoppter Schleife** (#263268): Die Antwort einer
+  zweiten Adresse auf die auslösende Mail geht ins Originalticket.
+- **Alte Antworten nach einem Neustart:** Die Wache las die letzten Mails
+  noch einmal und begann für Stunden alte Antworten eine Wache (#262994);
+  zwei davon hätten eine Schleife ergeben.
+- **Auto-Antwort auf die Bestätigung blieb liegen,** wenn kurz vorher
+  jemand dem Absender geschrieben hatte. An der Message-ID ist zu
+  erkennen, dass sie nicht der Kollegin gilt.
+
 ## [0.14.0] - 2026-12-16
 
 ### Hinzugefügt
@@ -33,7 +105,7 @@ die Versionierung folgt [SemVer](https://semver.org/lang/de/) (x.y.z).
   Schließen, wenn sich kein Ticket findet oder TANSS ablehnt.
 - **Wiederholte Auto-Antworten löschen** (mit `[mail_loop] prevent`): Hängt
   dieselbe Auto-Antwort schon am Ticket, aus dem dem Absender geschrieben
-  wurde, löscht die Wache die Wiederholung im Postfach (praxis-waldbrunn
+  wurde, löscht die Wache die Wiederholung im Postfach (eine Praxis
   antwortete am 15. und 16.12. auf zwei Mails aus #252857).
 
 ### Behoben
@@ -96,8 +168,8 @@ die Versionierung folgt [SemVer](https://semver.org/lang/de/) (x.y.z).
 
 ### Behoben
 
-- **Schleifenmail im Postfach nicht wiedererkannt** (info@lohr-urologe.de,
-  15.12.2026): TANSS speichert Mails ohne Zeichensatz-Angabe mit "?" statt
+- **Schleifenmail im Postfach nicht wiedererkannt**
+  (15.12.2026): TANSS speichert Mails ohne Zeichensatz-Angabe mit "?" statt
   Umlaut, Graph liefert sie richtig - der Textvergleich kam auf 87,8 %
   statt der nötigen 90 %, die Wache ließ jede Schleifenmail liegen. Der
   Vergleich setzt jetzt Umlaute, andere Nicht-ASCII-Zeichen und "?"
@@ -168,7 +240,7 @@ die Versionierung folgt [SemVer](https://semver.org/lang/de/) (x.y.z).
 - **Formular-Mails zuordnen** (`mail_assignment.py`,
   `[mail_assignment]`, ohne LLM): Mails aus dem EVA-Supportformular melden
   den Kundenkürzel der Praxis und den Namen der Person ("Kubez aus System:
-  GOLREU", "Name: Dr. Rozak"); TANSS legt das Ticket trotzdem ohne Firma
+  MUSTER", "Name: Dr. Testarzt"); TANSS legt das Ticket trotzdem ohne Firma
   an.
   - **Firma**: Das Ticket bekommt sofort die Firma mit genau diesem KUBEZ -
     nur, wenn der Kürzel eindeutig einer nicht gesperrten Firma gehört und
@@ -176,8 +248,8 @@ die Versionierung folgt [SemVer](https://semver.org/lang/de/) (x.y.z).
     gleich danach statt erst nach der Zuordnung von Hand. Nachgemessen an
     809 Formular-Tickets seit 01.10.: 765 ordneten die Kolleg*innen genau
     dem gemeldeten KUBEZ zu, 13 einer anderen Firma - meist der
-    Zweigstelle (SCHBRU -> SCHBRU1, EGLAMM -> EGLAMM-AS) -, 30 hatten ein
-    leeres Feld. Anlass: #261605.
+    Zweigstelle (MUSTER -> MUSTER1) -, 30 hatten ein leeres Feld.
+    Anlass: #261605.
   - **Person**: Der Name wird gegen die aktiven Ansprechpartner der Firma
     abgeglichen (Nachname, bei Gleichstand der Vorname; Titel und Anrede
     zählen nicht). Passt genau einer, wird er Zuweisung und - falls leer -
@@ -331,7 +403,7 @@ die Versionierung folgt [SemVer](https://semver.org/lang/de/) (x.y.z).
   - Anmeldung an Graph als Anwendung mit Zertifikat (`msal`, kein
     Client-Secret), Recht `Mail.ReadWrite`. Einzellauf `--graph-check`.
     Die Wache ist zunächst aus (`enabled = false`).
-  - Durchgespielt mit den 72 Mails der EGLAMM-Schleifen vom 09. bis 26.11.:
+  - Durchgespielt mit 72 Mails aus echten Schleifen vom 09. bis 26.11.:
     jede Schleife löst bei der ersten automatischen Antwort eine Wache aus,
     die jeweils nächste Schleifenmail wäre abgefangen worden.
 - **Namen in der Beschreibung**: Beide Aufbereitungen (Sprachnachricht und
@@ -613,8 +685,8 @@ die Versionierung folgt [SemVer](https://semver.org/lang/de/) (x.y.z).
   Tickets auch von Hand.
 
 - **Klartext statt IDs im Log**: Die Meldung nach einem Ticket-Update nennt
-  jetzt die KUBEZ der Firma und den Namen des Melders ("Firma RAUMAR,
-  Melder Hr. Dr. med. Sascha Orlik") statt der Datensatz-IDs; ohne
+  jetzt die KUBEZ der Firma und den Namen des Melders ("Firma MUSTER,
+  Melder Hr. Dr. med. Max Muster") statt der Datensatz-IDs; ohne
   Datenbank bleibt es bei "Firma #2249". Das gilt auch für die
   Dry-run-Ausgabe (die zusätzlich den geplanten Betreff zeigt), die Warnung
   über eine nicht ladbare Ansprechpartnerliste und die Begründung
@@ -689,8 +761,8 @@ die Versionierung folgt [SemVer](https://semver.org/lang/de/) (x.y.z).
 ### Behoben
 
 - Rufnummern-Zuordnung fand national gepflegte Nummern nicht: Starface
-  liefert international (0049702451366), TANSS speichert national
-  (07024/51366), und der identify-Endpunkt gleicht das 0049-Präfix nicht
+  liefert international (0049711000000), TANSS speichert national
+  (0711/000000), und der identify-Endpunkt gleicht das 0049-Präfix nicht
   selbst an. Findet die gelieferte Nummer nichts, wird jetzt zusätzlich
   die auf 0... normalisierte Schreibweise probiert (0049/+49 -> 0;
   ausländische Nummern bleiben unverändert).

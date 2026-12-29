@@ -8,7 +8,7 @@ Beschreibung: Prüft das Schwärzen von Passwörtern vor dem LLM-Aufruf:
               geschwärzten Strukturen (URL, E-Mail, IP, Datum, Produktnamen)
               und die Einstellungen aus [masking]. Alle Beispiel-Passwörter
               sind erfunden.
-Letzte Änderung: 2026-11-26
+Letzte Änderung: 2026-12-23
 """
 
 import pytest
@@ -57,14 +57,14 @@ def test_surrounding_punctuation_stays():
     "Eternus02 meldet BATTERY#0/1 EXPIRATION",          # Produktname
     "GA-Build411 und MR-1-Build490 installiert",          # Trenner
     "SUSEServer1.0 läuft, Port1,Port4 frei",
-    "siehe https://wa.me/+499342962180?text=Hallo123",    # URL
+    "siehe https://wa.me/+49711000000?text=Hallo123",     # URL
     "Mail an Praxis.Mueller2024@example.de",              # E-Mail
-    "Server 192.168.38.13:8080 und 2a01:4f8:c2c:ce57::1", # IP-Adressen
+    "Server 192.168.38.13:8080 und 2001:db8:c2c:ce57::1", # IP-Adressen
     "Termin 02.12.2026 10:00, Tel. +49(0)7141/121210",    # Datum, Telefon
     "Pfad C:\\EVA\\Befunde2026 und \\\\srv01\\Daten",      # Pfade
     "Ticket #260140, Fehler 0xc0000225",
-    'charset="utf-8" <tel:+49-9342-962130>',             # Markup
-    "Weinhold, Renate *27.03.62",
+    'charset="utf-8" <tel:+49-711-000000>',             # Markup
+    "Beispiel, Erika *01.01.70",
     "Wir brauchen dringend einen Rückruf zur Röntgenanlage.",
     # Fehltreffer aus dem Test mit echten Tickets (26.11.2026)
     "Befund2PACS, Orga930M und iPhone15Pro",              # Produktnamen

@@ -6,7 +6,7 @@ Datei: mail_assignment.py
 Beschreibung: Ordnet Mail-Tickets aus dem EVA-Supportformular ohne LLM
               zu. EVA schreibt den Kundenkürzel der Praxis und den Namen
               der meldenden Person in jede Formular-Mail ("Kubez aus
-              System: GOLREU", "Name: Dr. Rozak"); TANSS legt das Ticket
+              System: MUSTER", "Name: Dr. Testarzt"); TANSS legt das Ticket
               trotzdem ohne Firma an.
               - Firma: der KUBEZ wird gegen firmen.displayID aufgelöst -
                 genau eine aktive Firma, sonst nichts -, solange das
@@ -16,7 +16,7 @@ Beschreibung: Ordnet Mail-Tickets aus dem EVA-Supportformular ohne LLM
                 wird er Melder (falls leer) und Zuweisung (falls leer oder
                 nur die Firma). Sonst entscheidet danach das LLM der
                 Mail-Triage, wie bei freien Mails.
-Letzte Änderung: 2026-12-04
+Letzte Änderung: 2026-12-23
 """
 
 import logging
@@ -32,7 +32,7 @@ LOG = logging.getLogger("tanss_triage.mail_assignment")
 KEY_PREFIX = "mailassign:"
 STATUS_DONE = 1000
 # Ein KUBEZ ist kurz: Buchstaben und Ziffern, Zweigstellen mit "-" oder "_"
-# (SCHAAL-HDH, EGLAMM-AS).
+# (MUSTER-NORD, MUSTER_2).
 KUBEZ_PATTERN = r"([A-Za-z0-9][A-Za-z0-9_-]{1,19})(?![\w-])"
 
 
@@ -57,7 +57,7 @@ def is_form_mail(text, kubez_labels):
 
 def extract_kubez(text, labels):
     """Der Kürzel hinter dem ersten Feld aus labels ("Kubez aus System:
-    GOLREU" -> "GOLREU") oder "", wenn keins da oder das Feld leer ist."""
+    MUSTER" -> "MUSTER") oder "", wenn keins da oder das Feld leer ist."""
     for label in labels or []:
         match = re.search(_field_pattern(label) + KUBEZ_PATTERN,
                           text or "", re.IGNORECASE)
@@ -67,7 +67,7 @@ def extract_kubez(text, labels):
 
 
 def extract_form_name(text, labels):
-    """Der Eintrag im Namensfeld ("Name: Dr. Rozak" -> "Dr. Rozak") oder
+    """Der Eintrag im Namensfeld ("Name: Dr. Testarzt" -> "Dr. Testarzt") oder
     ""."""
     for label in labels or []:
         match = re.search(_field_pattern(label) + r"([^\r\n]*)",

@@ -10,7 +10,7 @@ Beschreibung: Ansprechpartner eines Mail-Tickets: Namensabgleich gegen die
               leer ist - die Zuweisung auch, wenn sie bloß auf die Firma
               des Tickets zeigt (die setzt TANSS-Triage selbst als
               Vorstufe). Eine Person, die schon zugewiesen ist, bleibt.
-Letzte Änderung: 2026-12-04
+Letzte Änderung: 2026-12-23
 """
 
 import re
@@ -25,8 +25,8 @@ NAME_NOISE = {"dr", "dres", "med", "prof", "fr", "frau", "hr", "herr",
 
 def name_words(text):
     """Die Wörter eines Namensfelds, klein, ohne Titel und Anrede
-    ("Dr. Rozak" -> {"rozak"}, "Schiesser Nicole" -> {"schiesser",
-    "nicole"}). Bindestrich und Apostroph bleiben Teil des Namens."""
+    ("Dr. Testarzt" -> {"testarzt"}, "Beispiel Erika" -> {"beispiel",
+    "erika"}). Bindestrich und Apostroph bleiben Teil des Namens."""
     words = set()
     for word in re.split(r"[^\w'-]+", (text or "").lower()):
         word = word.strip("'-")
@@ -56,7 +56,7 @@ def match_contact_by_name(name, contacts):
 
 def contact_label(contact):
     """Eine Zeile der Kandidatenliste: "Vorname Nachname (Funktion),
-    adresse@praxis.de"."""
+    adresse@praxis.example"."""
     name = " ".join(part.strip() for part in (contact.get("vorname"),
                                               contact.get("nachname"))
                     if isinstance(part, str) and part.strip())

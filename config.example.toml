@@ -84,9 +84,14 @@ name = "HLE"                      # nur fürs Log
 # bearbeiten" und "Ticket-System: Deadline bearbeiten".
 enabled = true
 mail_tickets = true               # auch Mail-Tickets (nur von Menschen)
-title_prefix = "SERVERAUSFALL !! "
+title_prefix = "PRAXISAUSFALL !! "
 tag_id = 53                       # tag.id von "DRINGEND"; 0 = kein Tag
 tag_name = "DRINGEND"             # nur fürs Log
+# Diese Adressen bekommen bei jedem erkannten Praxisausfall eine Mail (eine
+# je Ticket); leer = keine Mail. Das SMTP-Konto steht in der .env (SMTP_*).
+# Keine Adresse eintragen, deren Mails in TANSS landen (tanss@, support@) -
+# sonst wird jede Ausfall-Mail ein Ticket. Testen: --smtp-check.
+mail_recipients = []              # z. B. ["name@example.de"]
 
 [duplicates]
 # Duplikat-Erkennung (braucht ein LLM, sonst ruht sie): Ein Ticket wird
@@ -151,7 +156,7 @@ assign_person = true
 
 [mail_assignment]
 # Mails aus dem EVA-Supportformular melden Kundenkürzel und Person
-# ("Kubez aus System: GOLREU", "Name: Dr. Rozak"). Ohne LLM bekommt das
+# ("Kubez aus System: MUSTER", "Name: Dr. Testarzt"). Ohne LLM bekommt das
 # Ticket die Firma mit genau diesem KUBEZ (firmen.displayID, eindeutig,
 # nicht gesperrt; nur, wenn es noch keiner Firma gehört) und die Person,
 # deren Nachname im Namensfeld steht (Zuweisung, Melder falls leer).
@@ -268,23 +273,26 @@ enabled = true
 intercept = false
 # Vorbeugend löschen (nur mit intercept): Das Postfach wird ständig
 # abgefragt, nicht nur während einer Wache, und jede automatische Antwort
-# auf eine Mail von TANSS ohne Ticketnummer im Betreff wird gelöscht - sie
-# gilt der Eingangsbestätigung und würde nur ein neues Ticket samt
-# Bestätigung erzeugen, den Beginn einer Schleife. Liegen bleibt sie, wenn
-# aus TANSS in den 15 Minuten davor jemand an den Absender geschrieben hat.
+# auf eine Eingangsbestätigung ohne Ticketnummer im Betreff wird gelöscht -
+# sie würde nur ein neues Ticket samt Bestätigung erzeugen, den Beginn
+# einer Schleife. Antworten auf Mails der Kolleg*innen bleiben liegen.
 # --graph-check markiert die Kandidaten mit [weg].
 prevent = false
-# Domäne der Message-IDs, die TANSS vergibt; leer = Host der base_url.
+# Domäne der Message-IDs von Eingangsbestätigungen; leer = Host der
+# base_url.
 tanss_message_domain = ""
 # Ordner, den TANSS abholt (bekannter Name wie "inbox" oder Ordner-ID).
 folder = "inbox"
-# Takt der Erkennung in der TANSS-Datenbank und - nur solange eine Wache
-# läuft - des Postfach-Abrufs über Graph, in Sekunden. Der Postfach-Abruf
+# Takt der Erkennung in der TANSS-Datenbank und des Postfach-Abrufs über
+# Graph (nur mit prevent), in Sekunden. Der Postfach-Abruf
 # muss höchstens halb so lang sein wie der Abruf von TANSS (minütlich),
 # mindestens 10 s - das Graph-Kontingent teilt sich die Wache mit TANSS.
 detect_interval_seconds = 15
 poll_interval_seconds = 15
 tanss_fetch_seconds = 60
+# Postfach-Abruf, solange eine Wache läuft (3 bis poll_interval_seconds) -
+# dann ist die nächste Schleifenmail schon unterwegs.
+watch_poll_seconds = 5
 # Dauer einer Wache; jeder Fang verlängert sie um diese Zeit.
 watch_minutes = 10
 # Abgefangen werden nur automatische Antworten: Mails mit

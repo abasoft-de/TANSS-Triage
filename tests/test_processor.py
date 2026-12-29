@@ -7,7 +7,7 @@ Beschreibung: Prüft die Hilfsfunktionen des Prozessors (Audio-Filter,
               Starface-Erkennung, Anrufer-Extraktion, Überschreib-Schutz)
               und den Gesamtablauf mit gemocktem TANSS-Client, Whisper
               und LLM.
-Letzte Änderung: 2026-12-14
+Letzte Änderung: 2026-12-23
 """
 
 import logging
@@ -25,13 +25,13 @@ from tanss_triage.state import State
 from tanss_triage.tanss_client import TanssApiError
 from tanss_triage.transcriber import Transcript
 
-STARFACE_SUBJECT = ("Sie haben eine Sprachnachricht von  00497432994360 "
+STARFACE_SUBJECT = ("Sie haben eine Sprachnachricht von  0049711000001 "
                     "in Zentrale Überlauf erhalten")
 STARFACE_SUBJECT_WITH_NAME = (
-    "Sie haben eine Sprachnachricht von STABRA (Praxis Stark) "
-    "004971359390790 in Zentrale Überlauf erhalten")
+    "Sie haben eine Sprachnachricht von MUSTER (Praxis Muster) "
+    "0049711000002 in Zentrale Überlauf erhalten")
 STARFACE_BODY = ("WARNUNG: EXTERNE NACHRICHT ...\nSie haben am 10.09.26 um "
-                 "10:15 Uhr eine Sprachmitteilung von 00497432994360 "
+                 "10:15 Uhr eine Sprachmitteilung von 0049711000001 "
                  "auf Ihre Voicemail-Box Zentrale Überlauf der "
                  "STARFACE-Telefonanlage erhalten.")
 
@@ -53,7 +53,7 @@ def test_audio_filter_accepts_extension_and_mime():
 def test_starface_mail_detection():
     history = {"mails": [
         {"inbound": False, "senderEMail": "starface@tele-x.abasoft-gmbh.de"},
-        {"inbound": True, "senderEMail": "kunde@praxis.de"},
+        {"inbound": True, "senderEMail": "kunde@praxis.example"},
         {"inbound": True,
          "senderEMail": "STARFACE@tele-x.abasoft-gmbh.de",
          "subject": STARFACE_SUBJECT},
@@ -62,57 +62,57 @@ def test_starface_mail_detection():
                               ["starface@tele-x.abasoft-gmbh.de"])
     assert mail is not None
     assert mail["subject"] == STARFACE_SUBJECT
-    assert find_starface_mail(history, ["anderes@muster.de"]) is None
+    assert find_starface_mail(history, ["anderes@muster.example"]) is None
     assert find_starface_mail({}, ["x"]) is None
 
 
 def test_caller_from_subject():
     number, box = extract_caller_info({"subject": STARFACE_SUBJECT})
-    assert number == "00497432994360"
+    assert number == "0049711000001"
     assert box == "Zentrale Überlauf"
 
 
 def test_caller_from_subject_with_name():
     number, box = extract_caller_info(
         {"subject": STARFACE_SUBJECT_WITH_NAME})
-    assert number == "004971359390790"
+    assert number == "0049711000002"
 
 
 def test_caller_with_duplicated_number():
     # Starface nennt die Nummer teils doppelt (Name = Nummer) - das darf
     # nicht zu einer verschmolzenen Doppelnummer werden.
     number, box = extract_caller_info({"subject": (
-        "Sie haben eine Sprachnachricht von Anwendung 004915786757169 "
-        "004915786757169 in Zentrale Nacht erhalten")})
-    assert number == "004915786757169"
+        "Sie haben eine Sprachnachricht von Anwendung 004915700000000 "
+        "004915700000000 in Zentrale Nacht erhalten")})
+    assert number == "004915700000000"
     assert box == "Zentrale Nacht"
 
 
 def test_caller_number_with_separators():
     from tanss_triage.processor import extract_phone_number
-    assert extract_phone_number("Zentrale 06154/6006-0") == "0615460060"
+    assert extract_phone_number("Zentrale 0711/00000-0") == "0711000000"
     assert extract_phone_number("+49 30 1234567") == "1234567"
     assert extract_phone_number("kein Anschluss") == ""
 
 
 def test_normalize_phone_number():
     from tanss_triage.processor import normalize_phone_number
-    assert normalize_phone_number("0049702451366") == "0702451366"
-    assert normalize_phone_number("+49702451366") == "0702451366"
-    assert normalize_phone_number("0702451366") == "0702451366"   # schon national
+    assert normalize_phone_number("0049711000000") == "0711000000"
+    assert normalize_phone_number("+49711000000") == "0711000000"
+    assert normalize_phone_number("0711000000") == "0711000000"   # schon national
     assert normalize_phone_number("0043123456") == "0043123456"   # Ausland bleibt
     assert normalize_phone_number("") == ""
 
 
 def test_assignment_retries_with_national_number(tmp_path):
     # identify kennt nur die nationale Schreibweise (wie TANSS sie pflegt)
-    subject = ("Sie haben eine Sprachnachricht von  0049702451366 "
+    subject = ("Sie haben eine Sprachnachricht von  0049711000000 "
                "in Zentrale Überlauf erhalten")
     history = {"mails": [dict(STARFACE_HISTORY["mails"][0],
                               subject=subject)], "comments": []}
-    identify_map = {"0702451366": {"fromPhoneNrInfos": {
+    identify_map = {"0711000000": {"fromPhoneNrInfos": {
         "foundType": "COMPANY",
-        "items": [{"type": "COMPANY", "id": 2249, "name": "Zahnarzt Wendlingen",
+        "items": [{"type": "COMPANY", "id": 2249, "name": "Praxis Muster",
                    "charsLeftOut": 0}]}}}
     client = FakeClient(AUDIO_DOCUMENTS, history, STARFACE_TICKET,
                         identify_map=identify_map)
@@ -121,18 +121,18 @@ def test_assignment_retries_with_national_number(tmp_path):
 
     # Normalfall: die nationale Schreibweise wird zuerst (und hier als
     # einzige) angefragt
-    assert client.identified_numbers == ["0702451366"]
+    assert client.identified_numbers == ["0711000000"]
     _, update = client.updates[0]
     assert update["companyId"] == 2249
 
 
 def test_assignment_falls_back_to_delivered_number(tmp_path):
     # Exot: TANSS kennt die Nummer nur in der gelieferten 0049-Form
-    subject = ("Sie haben eine Sprachnachricht von  0049702451366 "
+    subject = ("Sie haben eine Sprachnachricht von  0049711000000 "
                "in Zentrale Überlauf erhalten")
     history = {"mails": [dict(STARFACE_HISTORY["mails"][0],
                               subject=subject)], "comments": []}
-    identify_map = {"0049702451366": {"fromPhoneNrInfos": {
+    identify_map = {"0049711000000": {"fromPhoneNrInfos": {
         "foundType": "COMPANY",
         "items": [{"type": "COMPANY", "id": 2249, "charsLeftOut": 0}]}}}
     client = FakeClient(AUDIO_DOCUMENTS, history, STARFACE_TICKET,
@@ -140,21 +140,21 @@ def test_assignment_falls_back_to_delivered_number(tmp_path):
     processor = _processor(_config(tmp_path), client, llm=None)
     processor.process_ticket(4711)
 
-    assert client.identified_numbers == ["0702451366", "0049702451366"]
+    assert client.identified_numbers == ["0711000000", "0049711000000"]
     assert client.updates[0][1]["companyId"] == 2249
 
 
 def test_caller_from_body_when_subject_empty():
     number, box = extract_caller_info({"subject": "",
                                        "bodyPlain": STARFACE_BODY})
-    assert number == "00497432994360"
+    assert number == "0049711000001"
     assert box == "Zentrale Überlauf"
 
 
 def test_overwrite_protection():
     pattern = "^Sie haben eine Sprachnachricht"
     assert should_replace_title(STARFACE_SUBJECT, pattern)
-    assert not should_replace_title("Fax defekt bei Dr. Klein", pattern)
+    assert not should_replace_title("Fax defekt bei Dr. Muster", pattern)
     boiler = ["WARNUNG: EXTERNE NACHRICHT", "STARFACE"]
     assert should_replace_content(STARFACE_BODY, boiler)
     assert should_replace_content("... ihre Starface-Anlage ...", boiler)
@@ -214,7 +214,7 @@ class FakeClient:
         return self.identify
 
     def get_company_employees(self, company_id):
-        return [{"id": 7, "name": "Duft, Petra"}]
+        return [{"id": 7, "name": "Beispiel, Petra"}]
 
     def get_mail(self, mail_id):
         return self.mail_details.get(mail_id, {})
@@ -229,14 +229,14 @@ class FakeClient:
 
 class FakeTranscriber:
     def transcribe(self, path):
-        return Transcript(text="Hallo, hier Frau Duft, das Fax geht nicht.",
+        return Transcript(text="Hallo, hier Frau Beispiel, das Fax geht nicht.",
                           duration=25.0, language="de")
 
 
 class FakeLlm:
     def complete(self, system, user, schema=None):
         return ('{"betreff": "Faxversand gestört", '
-                '"beschreibung": "Fax geht nicht.\\nAnrufer: Frau Duft", '
+                '"beschreibung": "Fax geht nicht.\\nAnrufer: Frau Beispiel", '
                 '"melder_id": 7}')
 
 
@@ -271,7 +271,7 @@ AUDIO_DOCUMENTS = [{"id": 55, "fileName": "voicemail-2026-09-10_10-15.wav",
 
 IDENTIFY_EMPLOYEE = {"fromPhoneNrInfos": {
     "foundType": "EMPLOYEE",
-    "items": [{"type": "EMPLOYEE", "id": 7, "name": "Duft, Petra",
+    "items": [{"type": "EMPLOYEE", "id": 7, "name": "Beispiel, Petra",
                "companyId": 94, "charsLeftOut": 0}]}}
 
 
@@ -285,11 +285,11 @@ def test_starface_ticket_full_flow(tmp_path):
     assert len(client.comments) == 1
     _, title, body, internal = client.comments[0]
     assert title == "Transkript: voicemail-2026-09-10_10-15.wav"
-    assert "Frau Duft, das Fax geht nicht" in body
+    assert "Frau Beispiel, das Fax geht nicht" in body
     assert MARKER_PREFIX not in body       # kein Marker mehr (Vorgabe)
     assert "Datei:" not in body
     # Ohne DB-Labels greifen die Fallbacks aus der identify-Antwort
-    assert "Zuordnung: Firma #94 | Duft, Petra" in body
+    assert "Zuordnung: Firma #94 | Beispiel, Petra" in body
     assert internal is True
 
     assert len(client.updates) == 1
@@ -317,7 +317,7 @@ def test_manually_edited_title_is_kept(tmp_path):
 
 
 def test_non_starface_only_gets_comment(tmp_path):
-    history = {"mails": [{"inbound": True, "senderEMail": "kunde@praxis.de",
+    history = {"mails": [{"inbound": True, "senderEMail": "kunde@praxis.example",
                           "subject": "Mail mit Diktat"}], "comments": []}
     ticket = {"id": 4712, "title": "Diktat", "content": "siehe Anhang",
               "companyId": 94}
@@ -335,16 +335,16 @@ def test_comment_format_with_db_labels(tmp_path):
                         identify=IDENTIFY_EMPLOYEE)
     processor = _processor(_config(tmp_path), client, llm=None,
                            labels=("ABASTU",
-                                   "Herr Dr. med. Sascha Orlik (Arzt)"))
+                                   "Herr Dr. med. Max Muster (Arzt)"))
     processor.process_ticket(4711)
 
     _, title, body, _ = client.comments[0]
     assert title == "Transkript: voicemail-2026-09-10_10-15.wav"
     lines = body.split("\n")
     assert lines[0] == ("Zuordnung: ABASTU | "
-                        "Herr Dr. med. Sascha Orlik (Arzt)")
+                        "Herr Dr. med. Max Muster (Arzt)")
     assert lines[1] == ""
-    assert lines[2].startswith("Hallo, hier Frau Duft")
+    assert lines[2].startswith("Hallo, hier Frau Beispiel")
     assert len(lines) == 3                 # kein Marker, keine Datei-Zeile
 
 
@@ -383,7 +383,7 @@ def test_without_llm_assignment_still_happens(tmp_path):
     _, update = client.updates[0]
     assert update["title"] == STARFACE_SUBJECT       # kein LLM, kein Rewrite
     # ... aber die Boilerplate-Beschreibung wird durch das Transkript ersetzt
-    assert update["content"] == "Hallo, hier Frau Duft, das Fax geht nicht."
+    assert update["content"] == "Hallo, hier Frau Beispiel, das Fax geht nicht."
     assert update["companyId"] == 94
     assert update["remitterId"] == 7
 
@@ -456,7 +456,7 @@ def test_mail_attachment_from_storage(tmp_path):
     assert len(client.comments) == 1
     _, title, body, _ = client.comments[0]
     assert title == "Transkript: voicemail-2026-09-15_08-00.wav"
-    assert "Frau Duft, das Fax geht nicht" in body
+    assert "Frau Beispiel, das Fax geht nicht" in body
     assert processor.state.is_done(
         "mail:356324:voicemail-2026-09-15_08-00.wav")
 
@@ -474,7 +474,7 @@ def test_mail_attachment_api_fallback(tmp_path):
     assert len(client.comments) == 1
     _, title, body, _ = client.comments[0]
     assert title == "Transkript: voicemail-2026-09-15_08-00.wav"
-    assert "Frau Duft, das Fax geht nicht" in body
+    assert "Frau Beispiel, das Fax geht nicht" in body
     assert processor.state.is_done(
         "mail:356324:voicemail-2026-09-15_08-00.wav")
 
@@ -506,13 +506,13 @@ def test_update_notes_name_company_and_person(tmp_path):
     client = FakeClient(AUDIO_DOCUMENTS, STARFACE_HISTORY, STARFACE_TICKET)
     processor = _processor(
         _config(tmp_path), client, llm=None,
-        labels=("ABASTU", "Herr Dr. med. Sascha Orlik (Arzt)"))
+        labels=("ABASTU", "Herr Dr. med. Max Muster (Arzt)"))
     assignment = Assignment(company_id=94, remitter_id=7)
 
     _, notes = processor._build_update(STARFACE_TICKET, True, assignment,
                                        None, transcript_text="Text")
     assert "Firma ABASTU" in notes
-    assert "Melder Herr Dr. med. Sascha Orlik (Arzt)" in notes
+    assert "Melder Herr Dr. med. Max Muster (Arzt)" in notes
 
 
 def test_update_notes_fall_back_to_ids_without_db(tmp_path):
